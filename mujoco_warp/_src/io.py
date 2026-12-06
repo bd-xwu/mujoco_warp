@@ -1899,7 +1899,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
   M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
   # M_tile_colmask/M_tile_offdiag: tile pattern of M, which seeds the sparse-tile Newton Cholesky
-  tile = types.TILE_SIZE_JTDAJ_DENSE
+  tile = types.sparse_cholesky_tile_size(mjm.nv, is_sparse(mjm), mjm.opt.solver)
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
@@ -1915,6 +1915,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         M_tile_colmask[i // tile, col // tile // 64] |= np.uint64(1) << np.uint64(col // tile % 64)
       elif col != i:
         M_tile_offdiag[i // tile] = 1
+  if mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and m.nefmK > 0:
+    rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz)
+    cols = m.efm_K_colind
+    ti, tc = rows // tile, cols // tile
+    hi, lo = np.maximum(ti, tc), np.minimum(ti, tc)
+    off_tile = hi != lo
+    np.bitwise_or.at(
+      M_tile_colmask,
+      (hi[off_tile], lo[off_tile] // 64),
+      np.uint64(1) << (lo[off_tile] % 64).astype(np.uint64),
+    )
+    M_tile_offdiag[ti[(~off_tile) & (rows != cols)]] = 1
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
   m.M_tile_colmask = M_tile_colmask
@@ -2372,7 +2384,8 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
   nv = mjm.nv
   if nv > types.H_ONE_TILE_MAX:
     # the blocked Cholesky's tiles, and its augmented row for Newton
-    nv_padded = round_up(nv + int(mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON), tile_size)
+    chol_tile = types.sparse_cholesky_tile_size(nv, is_sparse(mjm), mjm.opt.solver)
+    nv_padded = round_up(nv + int(mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON), chol_tile)
   else:
     # the one-tile Cholesky factors the padded tile: rows of whole 16-byte vectors
     nv_padded = round_up(nv, 4)

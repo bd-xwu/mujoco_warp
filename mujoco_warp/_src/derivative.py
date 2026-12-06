@@ -5780,6 +5780,7 @@ def eff_mul_m(
           skip_arr,
         ],
         outputs=[res],
+        block_dim=m.block_dim.eff_mul_diag_and_csr,
       )
     else:
       wp.launch(

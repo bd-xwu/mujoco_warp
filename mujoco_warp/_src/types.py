@@ -38,6 +38,19 @@ MJ_MAX_EPAFACES = 5
 
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
+TILE_SIZE_CHOLESKY_LARGE = 32
+CHOLESKY_LARGE_DIM = 256
+
+
+def sparse_cholesky_tile_size(nv: int, is_sparse: bool, solver_type: int) -> int:
+  """Tile size for sparse-tile Newton Cholesky factorization."""
+  return (
+    TILE_SIZE_CHOLESKY_LARGE
+    if (nv > CHOLESKY_LARGE_DIM and is_sparse and solver_type == SolverType.NEWTON)
+    else TILE_SIZE_JTDAJ_DENSE
+  )
+
+
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
@@ -101,9 +114,11 @@ class BlockDim:
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
+    eff_mul_diag_and_csr: effective-metric CSR SpMV block dimension (derivative)
     eff_prec_efm0: effective-metric efm0 preconditioner block dimension (derivative)
     eff_prec_efm0_gemm: effective-metric efm0 GEMM preconditioner block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
+    ipc_bvh_edge_edge: IPC flex edge-edge BVH query block dimension (collision_continuous)
     ipc_merit: IPC merit function reduction block dimension (ipc)
     ipc_publish: IPC working-set row assignment block dimension (ipc)
     render: render block dimension (render)
@@ -155,10 +170,12 @@ class BlockDim:
   contact_jac_sparse: int = 128
   # derivative
   eff_pcg: int = 128
+  eff_mul_diag_and_csr: int = 32
   eff_prec_efm0: int = 64
   eff_prec_efm0_gemm: int = 64
   discrete_free_gyro: int = 128
   # ipc
+  ipc_bvh_edge_edge: int = 128
   ipc_merit: int = 64
   ipc_publish: int = 256
   # render
@@ -3074,6 +3091,8 @@ class SolverContext:
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None
   h_col_mask: Optional[wp.array3d[wp.uint64]] = None
+  h_col_list: Optional[wp.array3d[int]] = None
+  h_col_cnt: Optional[wp.array2d[int]] = None
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None

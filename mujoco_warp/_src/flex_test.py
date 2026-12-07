@@ -3205,7 +3205,7 @@ class FlexCollisionTest(parameterized.TestCase):
     cand_elem = ws.elem.numpy()[:ncand]
     cand_vert = ws.vert.numpy()[:ncand]
     num_groups = int(ws.flex_num_groups.numpy()[0])
-    group_starts = ws.flex_group_start_indices.numpy()[:num_groups]
+    group_bounds = ws.flex_group_bounds.numpy()[:num_groups]
 
     def _tie_break(curr, sel):
       if sel < 0:
@@ -3227,8 +3227,7 @@ class FlexCollisionTest(parameterized.TestCase):
     self.assertGreater(num_groups, 0)
     checked_fps = False
     for g in range(num_groups):
-      g_start = group_starts[g]
-      g_end = group_starts[g + 1] if g + 1 < num_groups else ncand
+      g_start, g_end = int(group_bounds[g, 0]), int(group_bounds[g, 1])
       group_cands = [sort_val[si] for si in range(g_start, g_end) if cand_active_sorted[si] == 1]
       if len(group_cands) <= types.MJ_MAXCONPAIR:
         continue
@@ -4796,6 +4795,77 @@ class FlexContactParityTest(parameterized.TestCase):
     collision_flex._flex_geom_collision(m, d, ws)
 
     self.assertEqual(ws.flex_num_groups.numpy()[0], 0)
+
+  def test_dense_flex_contact_naconmax_zero(self):
+    """Dense flex contact Jacobian handles naconmax=0 without zero-stride range errors."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="dense"/>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" dim="2" count="2 2 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.2" radius="0.01" mass="0.5">
+            <contact condim="3" selfcollide="none"/>
+            <elasticity young="1e3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+      nconmax=0,
+    )
+    self.assertEqual(d.naconmax, 0)
+    # Move cloth into contact with the plane after put_data to exercise runtime clamping.
+    qpos = d.qpos.numpy().copy()
+    qpos[:, 2::3] -= 0.195
+    d.qpos.assign(qpos)
+    mjw.forward(m, d)
+    self.assertEqual(d.nacon.numpy()[0], 0)
+
+  def test_flex_collision_graph_capture_conditional(self):
+    """Nested wp.capture_if with radix_sort_pairs replays accurately across hit and miss states."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture requires a CUDA device")
+    xml = """
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="cube" type="grid" dim="3" count="3 3 2" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.005" radius="0.01" mass="0.5">
+          <contact condim="3" selfcollide="bvh"/>
+          <elasticity young="1e3"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml, nworld=2, overrides={"opt.graph_conditional": True})
+    qpos_hit = d.qpos.numpy().copy()
+    qpos_miss = qpos_hit.copy()
+    qpos_miss[:, 2::3] += 1.0
+
+    # Eager warmup and reference contact count in colliding pose.
+    mjw.forward(m, d)
+    ref_nacon = int(d.nacon.numpy()[0])
+    ref_qacc = d.qacc.numpy().copy()
+    self.assertGreater(ref_nacon, 0)
+
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+
+    # Replay colliding pose.
+    d.qpos.assign(qpos_hit)
+    d.qacc.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(int(d.nacon.numpy()[0]), ref_nacon)
+    np.testing.assert_allclose(d.qacc.numpy(), ref_qacc, atol=1e-5, rtol=1e-5)
+
+    # Replay non-colliding pose to verify conditional skip leaves zero contacts.
+    d.qpos.assign(qpos_miss)
+    d.qacc.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
 
   @parameterized.parameters(1, 2)
   def test_contact_3d_flex_interior_layer_culling(self, nworld):

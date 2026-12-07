@@ -38,6 +38,8 @@ MJ_MAX_EPAFACES = 5
 
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
+TILE_SIZE_CHOLESKY_SPARSE_LARGE = 32
+SPARSE_CHOLESKY_TILE32_DIM = 384
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
@@ -89,6 +91,7 @@ class BlockDim:
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
+    update_gradient_cholesky_sparse: sparse-tile Cholesky block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
     update_gradient_JTDAJ_dense: largest update gradient JTDAJ dense block dimension (solver)
     linesearch_iterative: linesearch iterative block dimension (solver)
@@ -142,6 +145,7 @@ class BlockDim:
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32
+  update_gradient_cholesky_sparse: int = 128
   update_gradient_JTDAJ_sparse: int = 128
   update_gradient_JTDAJ_dense: int = 128
   linesearch_iterative: int = 32
@@ -1738,6 +1742,7 @@ class Model:
     efm_BT_off: supernodal update block column offsets (nefmBT,)
     efm_L_M_src: M/qH CSR index for each diagonal block entry in efm_L (nefmL,)
     efm_L_K_src: efm_K CSR index for each entry in efm_L (nefmL,)
+    efm_L_comp_adr: component block boundaries in efm_L (ncomp+1,)
     callback: custom physics callbacks
     nbranch: number of branches (leaf-to-root paths)
     nv_pad: number of degrees of freedom + padding
@@ -1750,6 +1755,7 @@ class Model:
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
     nflexintcell: total interp cells (non-strain) for passive forces
+    max_flex_interp_npc: max nodes per interpolated flex cell
     is_sparse: full-coordinate constraint Jacobian layout (sparse CSR vs dense). Compacted solves
       select dense vs sparse workspace independently via nvmax (see Data.cM and Data.cJ). Does not
       affect M, whose factorization is a per-block decision -- see M_tiles and m_block_layout
@@ -1764,10 +1770,14 @@ class Model:
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
+    has_flex_flex_collide: whether any pair of distinct flexes can collide
+    has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_passive: whether any flex has passive contact enabled
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
     has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping
+    has_flex_elasticity: whether any non-interpolated flex has element stiffness
+    has_flex_2d_bending: whether any non-interpolated 2D flex has bending data
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
@@ -1895,10 +1905,13 @@ class Model:
     M_mulm_entry: sparse matmul column (low 32 bits) and matrix address (high 32 bits)
     flex_elemflexid: maps each element index directly to its flexid         (nflexelem,)
     flex_bvhflexid: maps each dynamic bvh node to its flexid                (nbvhdynamic,)
+    flex_bvh_leaf: dynamic bvh node indices of leaf nodes                   (nflexbvhleaf,)
     flex_bvh_tree: internal flex bvh node ids by tree depth
     flex_edgeflexid: maps each edge index directly to its flexid            (nflexedge,)
     flex_shellflexid: maps each shell index directly to its flexid          (nflexshelldata,)
     flex_vertflexid: maps each vertex index directly to its flexid          (nflexvert,)
+    flex_plane_id: plane geom ids eligible to collide with flex             (nflexplane,)
+    flex_geom_id: non-plane geom ids eligible to collide with flex          (nflexgeom,)
     flex_shelladr: maps each flex to its start shell index                  (nflex,)
     flex_faceadr: maps each flex to its start face index                    (nflex,)
     flex_simple: whether all vertices of flex are on simple bodies          (nflex,)
@@ -2375,6 +2388,7 @@ class Model:
   efm_BT_off: array("nefmBT", int)
   efm_L_M_src: array("nefmL", int)
   efm_L_K_src: array("nefmL", int)
+  efm_L_comp_adr: array("nefm_comp_adr", int)
   callback: Callback
   nbranch: int
   nv_pad: int
@@ -2386,6 +2400,7 @@ class Model:
   nmaxcondim: int
   nmaxpyramid: int
   nflexintcell: int
+  max_flex_interp_npc: int
   is_sparse: bool
   qLD_block_total: int
   qLD_block_adr: array("nv", int)
@@ -2398,10 +2413,14 @@ class Model:
   flg_surfacevel: bool
   has_sdf_geom: bool
   has_flex_selfcollide: bool
+  has_flex_flex_collide: bool
+  has_flex_rod_box: bool
   has_flex_passive: bool
   has_flex_snh: bool
   has_non_simple_flex: bool
   has_flex_edge_stiff_damp: bool
+  has_flex_elasticity: bool
+  has_flex_2d_bending: bool
   has_flex_stiff: bool
   has_tendon_stiffness: bool
   has_tendon_damping: bool
@@ -2520,10 +2539,13 @@ class Model:
   M_mulm_entry: array("nM_mulm", wp.uint64)
   flex_elemflexid: array("nflexelem", int)
   flex_bvhflexid: array("nbvhdynamic", int)
+  flex_bvh_leaf: array("nflexbvhleaf", int)
   flex_bvh_tree: tuple[array("nbvhdynamic", int), ...]
   flex_edgeflexid: array("nflexedge", int)
   flex_shellflexid: array("nflexshelldata", int)
   flex_vertflexid: array("nflexvert", int)
+  flex_plane_id: array("nflexplane", int)
+  flex_geom_id: array("nflexgeom", int)
   flex_shelladr: array("nflex", int)
   flex_faceadr: array("nflex", int)
   flex_simple: array("nflex", bool)
@@ -3125,6 +3147,9 @@ class SolverContext:
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
+  # compact per-column active tile lists for multi-CTA right-looking sparse-tile Cholesky
+  h_col_cnt: Optional[wp.array2d[int]] = None
+  h_col_list: Optional[wp.array3d[int]] = None
 
 
 @dataclasses.dataclass

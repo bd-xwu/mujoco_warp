@@ -489,6 +489,7 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     "BT_off": np.zeros(0, dtype=np.int32),
     "L_M_src": np.zeros(0, dtype=np.int32),
     "L_K_src": np.zeros(0, dtype=np.int32),
+    "L_comp_adr": np.zeros(0, dtype=np.int32),
   }
   if efm_d is None or int(efm_d.nefmdof) <= 0 or int(efm_d.nefmL) <= 1 or float(efm_d.efm_L[0]) not in (1.0, 2.0):
     return empty
@@ -597,6 +598,12 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   if mapped_lower_K != total_lower_K:
     return empty
 
+  # Partition lower-triangular 3x3 blocks into independent contiguous components.
+  min_col = np.array([int(L_colind[L_rowadr[3 * r_blk]]) // 3 for r_blk in range(nb)], dtype=np.int32)
+  suf_min = np.minimum.accumulate(min_col[::-1])[::-1]
+  cuts = [0] + [c for c in range(1, nb) if int(suf_min[c]) >= c] + [nb]
+  L_comp_adr = np.array(cuts, dtype=np.int32)
+
   return {
     "active": True,
     "nefmL": nL,
@@ -610,6 +617,7 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     "BT_off": BT_off,
     "L_M_src": L_M_src,
     "L_K_src": L_K_src,
+    "L_comp_adr": L_comp_adr,
   }
 
 
@@ -1041,8 +1049,51 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_flex_selfcollide = bool(
     mjm.nflex > 0 and np.any((mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0))
   )
+  has_flex_flex_collide = False
+  for f1 in range(mjm.nflex):
+    if mjm.flex_bvhadr[f1] < 0:
+      continue
+    for f2 in range(f1 + 1, mjm.nflex):
+      if mjm.flex_bvhadr[f2] < 0:
+        continue
+      if (mjm.flex_contype[f1] & mjm.flex_conaffinity[f2]) or (mjm.flex_contype[f2] & mjm.flex_conaffinity[f1]):
+        has_flex_flex_collide = True
+        break
+    if has_flex_flex_collide:
+      break
+  m.has_flex_flex_collide = has_flex_flex_collide
+  if mjm.nflex > 0 and mjm.ngeom > 0:
+    flex_ct_or = int(np.bitwise_or.reduce(mjm.flex_contype))
+    flex_ca_or = int(np.bitwise_or.reduce(mjm.flex_conaffinity))
+    geom_compat = ((mjm.geom_contype & flex_ca_or) != 0) | ((mjm.geom_conaffinity & flex_ct_or) != 0)
+    is_plane = mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE
+    is_elem_geom = np.isin(
+      mjm.geom_type,
+      (
+        mujoco.mjtGeom.mjGEOM_SPHERE,
+        mujoco.mjtGeom.mjGEOM_CAPSULE,
+        mujoco.mjtGeom.mjGEOM_BOX,
+        mujoco.mjtGeom.mjGEOM_CYLINDER,
+        mujoco.mjtGeom.mjGEOM_ELLIPSOID,
+        mujoco.mjtGeom.mjGEOM_MESH,
+      ),
+    )
+    m.flex_plane_id = np.nonzero(is_plane & geom_compat)[0].astype(np.int32)
+    m.flex_geom_id = np.nonzero(is_elem_geom & geom_compat)[0].astype(np.int32)
+  else:
+    m.flex_plane_id = np.zeros(0, dtype=np.int32)
+    m.flex_geom_id = np.zeros(0, dtype=np.int32)
   m.has_flex_passive = bool(
     mjm.nflex > 0 and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_interp == 0) & (mjm.flex_dim >= 2))
+  )
+  m.has_flex_elasticity = bool(
+    any(mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex))
+  )
+  m.has_flex_2d_bending = bool(
+    any(
+      mjm.flex_interp[f] == 0 and mjm.flex_dim[f] == 2 and mjm.flex_bendingadr[f] >= 0 and mjm.flex_edgenum[f] > 0
+      for f in range(mjm.nflex)
+    )
   )
   m.has_flex_snh = any(
     mjm.flex_interp[f] == 0
@@ -1144,6 +1195,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.flg_gravcomp = np.array([int(np.any(mjm.body_gravcomp[1:] != 0))], dtype=np.int32)
   m.nflexintcell = _get_nflexintcell(mjm)
+  m.max_flex_interp_npc = max(
+    ((abs(int(o)) + 1) ** (2 if int(o) < 0 else 3) for o in mjm.flex_interp if int(o) != 0),
+    default=0,
+  )
   efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   m.nefmK = int(efm_d.nefmK) if efm_d else 0
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
@@ -1363,6 +1418,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_BT_off = chol_info["BT_off"]
   m.efm_L_M_src = chol_info["L_M_src"]
   m.efm_L_K_src = chol_info["L_K_src"]
+  m.efm_L_comp_adr = chol_info["L_comp_adr"]
 
   m.has_unsupported_flex_interp = bool(any(int(x) < -1 or int(x) >= 2 for x in mjm.flex_interp))
 
@@ -1904,11 +1960,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
   M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
-  # M_tile_colmask/M_tile_offdiag: tile pattern of M, which seeds the sparse-tile Newton Cholesky
-  tile = types.TILE_SIZE_JTDAJ_DENSE
-  ntiles = max(1, (m.nv_pad + tile - 1) // tile)
-  M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
-  M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
   for i in range(mjm.nv):
     rowadr = mjm.M_rowadr[i]
     rownnz = mjm.M_rownnz[i]
@@ -1917,22 +1968,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       col = int(mjm.M_colind[madr])
       M_elemid[i, col] = madr
       M_hinit_i[madr] = i
-      if col // tile < i // tile:
-        M_tile_colmask[i // tile, col // tile // 64] |= np.uint64(1) << np.uint64(col // tile % 64)
-      elif col != i:
-        M_tile_offdiag[i // tile] = 1
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
-  m.M_tile_colmask = M_tile_colmask
-  m.M_tile_offdiag = M_tile_offdiag
-  # whether M and its reverse-elimination fill-in cover every tile holding real DOFs
-  ntiles_nv = (mjm.nv + tile - 1) // tile
-  colmask = [sum(int(w) << (64 * k) for k, w in enumerate(row)) for row in M_tile_colmask[:ntiles_nv]]
-  for tk in range(ntiles_nv - 1, 0, -1):
-    if colmask[tk]:
-      parent = colmask[tk].bit_length() - 1
-      colmask[parent] |= colmask[tk] & ((1 << parent) - 1)
-  m.M_tile_full = all(colmask[tk] == (1 << tk) - 1 for tk in range(ntiles_nv))
 
   # Precompute per-block gather indices for the dense-block densify (tile_load_indexed). For each
   # dense block and flat slot (row, col), store the CSR address of M[max(i,j), min(i,j)], or nC
@@ -2037,6 +2074,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # flex bvh nodes are the dynamic bvh nodes, stored after the static (body) nodes
   flex_bvhflexid = np.zeros(mjm.nbvhdynamic, dtype=np.int32)
+  flex_bvh_leaf = []
   flex_bvh_tree = {}
   for fi in range(mjm.nflex):
     bvhadr, bvhnum = mjm.flex_bvhadr[fi], mjm.flex_bvhnum[fi]
@@ -2046,7 +2084,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     for i in range(bvhadr, bvhadr + bvhnum):
       if mjm.bvh_nodeid[i] < 0:
         flex_bvh_tree.setdefault(mjm.bvh_depth[i], []).append(i)
+      else:
+        flex_bvh_leaf.append(i - mjm.nbvhstatic)
   m.flex_bvhflexid = flex_bvhflexid
+  m.flex_bvh_leaf = np.array(flex_bvh_leaf, dtype=np.int32)
   m.flex_bvh_tree = tuple(wp.array(flex_bvh_tree[i], dtype=int) for i in sorted(flex_bvh_tree))
 
   flex_bend_interp_map = []
@@ -2196,6 +2237,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_rod_is_chain = flex_rod_is_chain
   m.flex_rod_has_twist = flex_rod_has_twist
   m.flex_rod_is_box = flex_rod_is_box
+  m.has_flex_rod_box = bool(nflex > 0 and np.any(flex_rod_is_box))
   m.flex_rod_root_clamped = flex_rod_root_clamped
   m.flex_rod_tail_clamped = flex_rod_tail_clamped
   m.flex_eff_possible = flex_eff_possible
@@ -2208,6 +2250,61 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_rodedge_jnt = np.array(rodedge_jnt_list, dtype=np.int32)
   m.flex_elem_rodedge = flex_elem_rodedge
   m.flex_vert_rodelem = flex_vert_rodelem
+
+  # M_tile_colmask/M_tile_offdiag: static tile pattern of M (plus discrete efm_K and rod twist).
+  use_tile32 = mjm.nv > types.SPARSE_CHOLESKY_TILE32_DIM and mjm.nflex > 0 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+  tile = types.TILE_SIZE_CHOLESKY_SPARSE_LARGE if use_tile32 else types.TILE_SIZE_JTDAJ_DENSE
+  ntiles = max(1, (m.nv_pad + tile - 1) // tile)
+  M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
+  M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
+
+  def _mark_tile_edge(lo: int, hi: int):
+    t_lo, t_hi = lo // tile, hi // tile
+    if t_lo < t_hi:
+      M_tile_colmask[t_hi, t_lo // 64] |= np.uint64(1) << np.uint64(t_lo % 64)
+    else:
+      M_tile_offdiag[t_hi] = 1
+
+  for i in range(mjm.nv):
+    rowadr = mjm.M_rowadr[i]
+    for k in range(mjm.M_rownnz[i]):
+      col = int(mjm.M_colind[rowadr + k])
+      if col != i:
+        _mark_tile_edge(col, i)
+  if mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
+    if m.nefmK > 0:
+      for i in range(mjm.nv):
+        rowadr = int(m.efm_K_rowadr[i])
+        for k in range(int(m.efm_K_rownnz[i])):
+          col = int(m.efm_K_colind[rowadr + k])
+          if col > i:
+            _mark_tile_edge(i, col)
+    if m.nflexrodedge > 0:
+      for fi in range(nflex):
+        if mjm.flex_rigid[fi] or not flex_rod_has_twist[fi]:
+          continue
+        b_adr = int(mjm.flex_bendingadr[fi])
+        nhinge = int(mjm.flex_bending[b_adr]) if b_adr >= 0 else 0
+        eadr = int(flex_rod_edgeadr[fi])
+        for hi in range(nhinge):
+          if float(mjm.flex_bending[b_adr + 1 + types.ROD_HINGE_SIZE * hi + 8]) <= 0.0:
+            continue
+          jnt0 = int(m.flex_rodedge_jnt[eadr + hi])
+          jnt1 = int(m.flex_rodedge_jnt[eadr + hi + 1])
+          dof0 = int(mjm.jnt_dofadr[jnt0]) if jnt0 >= 0 else -1
+          dof1 = int(mjm.jnt_dofadr[jnt1]) if jnt1 >= 0 else -1
+          if dof0 >= 0 and dof1 >= 0 and dof0 != dof1:
+            _mark_tile_edge(min(dof0, dof1), max(dof0, dof1))
+  m.M_tile_colmask = M_tile_colmask
+  m.M_tile_offdiag = M_tile_offdiag
+  # whether the static pattern and its reverse-elimination fill-in cover every real-DOF tile
+  ntiles_nv = (mjm.nv + tile - 1) // tile
+  colmask = [sum(int(w) << (64 * k) for k, w in enumerate(row)) for row in M_tile_colmask[:ntiles_nv]]
+  for tk in range(ntiles_nv - 1, 0, -1):
+    if colmask[tk]:
+      parent = colmask[tk].bit_length() - 1
+      colmask[parent] |= colmask[tk] & ((1 << parent) - 1)
+  m.M_tile_full = all(colmask[tk] == (1 << tk) - 1 for tk in range(ntiles_nv))
 
   if m.efm_chol_active:
     all_twist_chains_exact = True
@@ -2350,9 +2447,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nM_mulm": len(m.M_mulm_entry),
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
+      "nefm_comp_adr": len(m.efm_L_comp_adr),
       "nefm0vert": len(m.efm0_s_dofid),
       "nefm0pad": m.efm0_A_inv.shape[0],
       "nefm0sK": len(m.efm0_K_s_val),
+      "nflexplane": len(m.flex_plane_id),
+      "nflexgeom": len(m.flex_geom_id),
+      "nflexbvhleaf": len(m.flex_bvh_leaf),
     }
   )
   for f in dataclasses.fields(types.Model):
@@ -2456,7 +2557,9 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
     tile_size = types.TILE_SIZE_JTDAJ_DENSE
   njmax_padded = round_up(njmax, tile_size)
   nv = mjm.nv
-  if nv > types.H_ONE_TILE_MAX:
+  if nv > types.SPARSE_CHOLESKY_TILE32_DIM and mjm.nflex > 0 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+    nv_padded = round_up(nv + 1, types.TILE_SIZE_CHOLESKY_SPARSE_LARGE)
+  elif nv > types.H_ONE_TILE_MAX:
     # the blocked Cholesky's tiles, and its augmented row for Newton
     nv_padded = round_up(nv + int(mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON), tile_size)
   else:

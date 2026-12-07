@@ -4438,8 +4438,7 @@ class CompactSolverTest(parameterized.TestCase):
     mjw.forward(m, d)
 
     ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
-    structural = integrator != "discrete"
-    self.assertEqual(ctx.h_tile_nz is None, structural)
+    self.assertIsNone(ctx.h_tile_nz)
     self.assertIsNotNone(ctx.h_row_mask)
     self.assertIsNotNone(ctx.h_col_mask)
     self.assertIsNotNone(ctx.h_tile_is_diag)
@@ -4452,43 +4451,42 @@ class CompactSolverTest(parameterized.TestCase):
     if nworld > 1:
       self.assertFalse(np.array_equal(ctx.h_tile_is_diag.numpy()[0], ctx.h_tile_is_diag.numpy()[1]))
 
-    if structural:
-      # the structural tile pattern matches the one detected from the values of H
-      ctx_value = solver.create_solver_context(m, d)
-      ntiles = ctx.h_col_mask.shape[1]
-      ctx_value.h_tile_nz = wp.empty((nworld, ntiles, ntiles), dtype=int)
-      solver.init_context(m, d, ctx_value, grad=True)
-      for mask in ("h_row_mask", "h_col_mask", "h_tile_is_diag"):
-        np.testing.assert_array_equal(getattr(ctx, mask).numpy(), getattr(ctx_value, mask).numpy())
+    # the structural tile pattern matches the one detected from the values of H
+    ctx_value = solver.create_solver_context(m, d)
+    ntiles = ctx.h_col_mask.shape[1]
+    ctx_value.h_tile_nz = wp.empty((nworld, ntiles, ntiles), dtype=int)
+    solver.init_context(m, d, ctx_value, grad=True)
+    for mask in ("h_row_mask", "h_col_mask", "h_tile_is_diag"):
+      np.testing.assert_array_equal(getattr(ctx, mask).numpy(), getattr(ctx_value, mask).numpy())
 
-      # the multi-word marking for more than 64 tiles matches the one-word marking
-      marks = []
-      for nwords in (1, 2):
-        col_mask = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
-        offdiag = wp.zeros((nworld, ntiles), dtype=int)
-        wp.launch(
-          solver._mark_h_tile_pattern_efc(nwords),
-          dim=(nworld, d.njmax),
-          inputs=[
-            d.nefc,
-            d.contact.dim,
-            d.contact.efc_address,
-            d.efc.id,
-            d.efc.J_rownnz,
-            d.efc.J_rowadr,
-            d.efc.J_colind,
-            d.efc.J,
-            d.efc.state,
-            ctx.done,
-            d.nefc,
-            d.nefc,
-          ],
-          outputs=[col_mask, offdiag],
-        )
-        marks.append((col_mask.numpy(), offdiag.numpy()))
-      np.testing.assert_array_equal(marks[0][0][..., 0], marks[1][0][..., 0])
-      np.testing.assert_array_equal(marks[1][0][..., 1], 0)
-      np.testing.assert_array_equal(marks[0][1], marks[1][1])
+    # the multi-word marking for more than 64 tiles matches the one-word marking
+    marks = []
+    for nwords in (1, 2):
+      col_mask = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
+      offdiag = wp.zeros((nworld, ntiles), dtype=int)
+      wp.launch(
+        solver._mark_h_tile_pattern_efc(nwords),
+        dim=(nworld, d.njmax),
+        inputs=[
+          d.nefc,
+          d.contact.dim,
+          d.contact.efc_address,
+          d.efc.id,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.efc.state,
+          ctx.done,
+          d.nefc,
+          d.nefc,
+        ],
+        outputs=[col_mask, offdiag],
+      )
+      marks.append((col_mask.numpy(), offdiag.numpy()))
+    np.testing.assert_array_equal(marks[0][0][..., 0], marks[1][0][..., 0])
+    np.testing.assert_array_equal(marks[1][0][..., 1], 0)
+    np.testing.assert_array_equal(marks[0][1], marks[1][1])
 
     for w in range(nworld):
       mjd.qpos[:] = qpos_np[w]
@@ -4709,6 +4707,174 @@ class CompactSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(J_out, J_ref, rtol=1e-4, atol=1e-4)
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_multi_cta_sparse_tile_cholesky_parity(self, nworld):
+    """Multi-CTA sparse-tile Cholesky matches 1-CTA and MuJoCo C on large discrete flex."""
+    xml_template = """
+    <mujoco>
+      <option integrator="{integrator}" solver="Newton" jacobian="sparse" timestep="0.005" tolerance="1e-10">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="cloth" type="grid" dim="2" count="14 14 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.015" radius="0.01" mass="1.0">
+          <contact condim="3" selfcollide="none"/>
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(
+      xml=xml_template.format(integrator="discrete"), nworld=nworld, qvel_noise=0.05, nconmax=512, njmax=1024
+    )
+    self.assertGreater(m.nv, 576)
+    self.assertEqual(solver._use_multi_cta_cholesky(m, d), wp.get_device().is_cuda)
+
+    # Euler flex with nv > 576 must stay on 1-CTA sparse-tile Cholesky.
+    _, _, m_euler, d_euler = test_data.fixture(xml=xml_template.format(integrator="Euler"), nworld=1)
+    self.assertFalse(solver._use_multi_cta_cholesky(m_euler, d_euler))
+
+    qpos_np = d.qpos.numpy().copy()
+    qvel_np = d.qvel.numpy().copy()
+    if nworld == 2:
+      qvel_np[1] *= 1.5
+      d.qvel.assign(qvel_np)
+
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_rl = d.qacc.numpy().copy()
+    qacc_smooth_rl = d.qacc_smooth.numpy().copy()
+
+    # Compare against 1-CTA sparse-tile Cholesky.
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    with mock.patch.object(solver, "_use_multi_cta_cholesky", return_value=False):
+      mjw.forward(m, d)
+    np.testing.assert_allclose(qacc_rl, d.qacc.numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qacc_smooth_rl, d.qacc_smooth.numpy(), atol=1e-4, rtol=1e-4)
+
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc_rl[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc_rl[0], qacc_rl[1]))
+
+  @parameterized.parameters(
+    ("Euler", False, False),
+    ("discrete", False, False),
+    ("discrete", True, False),
+    ("discrete", True, True),
+  )
+  def test_fused_diag_cg_parity(self, integrator, extra_body, disable_spring_damper):
+    """Fused diagonal CG matches MuJoCo C across Euler, discrete, and disabled rod flexes."""
+    extra_xml = '<body pos="0.4 0 0.2"><joint type="slide" axis="0 0 1"/><geom size="0.05"/></body>' if extra_body else ""
+    rod_xml = (
+      '<flexcomp name="rod" type="grid" dim="1" count="4 1 1" spacing="0.05 0.05 0.05" '
+      'pos="-0.3 0 0.2" radius="0.01" mass="0.2"><elasticity young="1e3"/></flexcomp>'
+      if disable_spring_damper
+      else ""
+    )
+    flag_xml = (
+      '<flag spring="disable" damper="disable" warmstart="disable"/>'
+      if disable_spring_damper
+      else '<flag warmstart="disable"/>'
+    )
+    xml = f"""
+    <mujoco>
+      <option integrator="{integrator}" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+        {flag_xml}
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        {extra_xml}
+        {rod_xml}
+        <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.015" radius="0.01" mass="0.5">
+          <contact condim="3" selfcollide="none"/>
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.4
+    d.qvel.assign(qvel_np)
+
+    ctx = solver.create_solver_context(m, d)
+    if extra_body and integrator == "discrete":
+      self.assertLess(3 * m.nefmdof, m.nv)
+    if disable_spring_damper:
+      self.assertIsNone(solver._cg_diag_prec(m, d, ctx))
+    else:
+      self.assertIsNotNone(solver._cg_diag_prec(m, d, ctx))
+
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc = d.qacc.numpy()
+    qpos_np = d.qpos.numpy()
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  def test_use_eff_solve_newton_general_csr_and_fluid(self):
+    """use_eff_solve_newton handles general CSR and falls back for fluid or disabled passive."""
+    base_xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton" timestep="0.005" {opt}>
+        <flag warmstart="disable" {flags}/>
+      </option>
+      <worldbody>
+        <body name="carrier" pos="0 0 0.2">
+          <joint type="hinge" axis="0 1 0"/>
+          <geom size="0.02"/>
+          <flexcomp name="pad" type="grid" dim="3" count="3 3 3" spacing="0.04 0.04 0.04"
+                    radius="0.005" mass="0.5" dof="trilinear">
+            <contact selfcollide="none"/>
+            <elasticity young="1e3" damping="1e-2"/>
+            <pin id="0 1 2 3"/>
+          </flexcomp>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=base_xml.format(opt="", flags=""), nworld=2, qvel_noise=0.1)
+    self.assertTrue(m.efm_general_csr)
+    self.assertTrue(solver.use_eff_solve_newton(m, d))
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.5
+    d.qvel.assign(qvel_np)
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_smooth = d.qacc_smooth.numpy()
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd_w, mjm, mjd)
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc_smooth[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc_smooth[0], qacc_smooth[1]))
+
+    _, _, m_fluid, d_fluid = test_data.fixture(xml=base_xml.format(opt='density="1.2" viscosity="0.01"', flags=""), nworld=1)
+    self.assertTrue(m_fluid.has_fluid)
+    self.assertFalse(solver.use_eff_solve_newton(m_fluid, d_fluid))
+
+    _, _, m_nopass, d_nopass = test_data.fixture(
+      xml=base_xml.format(opt="", flags='spring="disable" damper="disable"'), nworld=1
+    )
+    self.assertFalse(solver.use_eff_solve_newton(m_nopass, d_nopass))
 
 
 if __name__ == "__main__":

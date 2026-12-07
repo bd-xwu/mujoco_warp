@@ -639,7 +639,7 @@ class SupportTest(parameterized.TestCase):
       mjwarp._src.solver._symbolic_h_tile_cholesky(ntiles, False, False),
       dim=nworld,
       inputs=[done, tile_nz, nefc, nefc],
-      outputs=[row_mask, col_mask, tile_is_diag],
+      outputs=[row_mask, col_mask, tile_is_diag, wp.empty((0, 0), dtype=int), wp.empty((0, 0, 0), dtype=int)],
     )
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, False, False),

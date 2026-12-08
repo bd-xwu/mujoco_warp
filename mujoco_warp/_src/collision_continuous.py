@@ -2099,9 +2099,13 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
               stack[sp] = c1
               sp += 1
             else:
-              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)):
-                wp.printf("IPC BVH traversal stack overflow (depth >= %u)\n", _FLEX_BVH_STACK_SIZE)
-              wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))
+              prev = wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))  # kernel_analyzer: ignore[atomic]
+              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)) and not (prev & wp.static(OverflowType.BROADPHASE)):
+                wp.printf(
+                  "IPC BVH traversal stack overflow (depth >= %u)\n"
+                  "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE (or = 0 for all)\n",
+                  _FLEX_BVH_STACK_SIZE,
+                )
             node = c0
           elif hit0:
             node = c0
@@ -2266,9 +2270,13 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
               stack[sp] = c1
               sp += 1
             else:
-              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)):
-                wp.printf("IPC BVH traversal stack overflow (depth >= %u)\n", _FLEX_BVH_STACK_SIZE)
-              wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))
+              prev = wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))  # kernel_analyzer: ignore[atomic]
+              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)) and not (prev & wp.static(OverflowType.BROADPHASE)):
+                wp.printf(
+                  "IPC BVH traversal stack overflow (depth >= %u)\n"
+                  "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE (or = 0 for all)\n",
+                  _FLEX_BVH_STACK_SIZE,
+                )
             node = c0
           elif hit0:
             node = c0

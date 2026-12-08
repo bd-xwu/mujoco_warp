@@ -4085,7 +4085,15 @@ class CompactSolverTest(parameterized.TestCase):
 
     # the compact (m, d) that solve_compact passes to the solver
     nvp = d.nvmax_pad
-    m2 = dataclasses.replace(m, nv=nvp, nv_pad=nvp, is_sparse=False)
+    m2 = dataclasses.replace(
+      m,
+      nv=nvp,
+      nv_pad=nvp,
+      is_sparse=False,
+      M_tile_size=types.TILE_SIZE_JTDAJ_DENSE,
+      M_tile_has_efmK=False,
+      M_tile_full=False,
+    )
     efc2 = dataclasses.replace(d.efc, J=d.cJ, Ma=d.cMa)
     d2 = dataclasses.replace(
       d,

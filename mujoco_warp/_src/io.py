@@ -1151,11 +1151,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
   if m.nefmK > 0:
     # _add_efmK_metric_dense updates each (r, c) once per row without atomics
-    efm_k_rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz)
-    same_row = efm_k_rows[:-1] == efm_k_rows[1:]
-    assert bool(np.all(m.efm_K_colind[:-1][same_row] < m.efm_K_colind[1:][same_row])), (
-      "efm_K_colind must be strictly increasing within each row"
-    )
+    efm_k_keys = np.repeat(np.arange(mjm.nv, dtype=np.int64), m.efm_K_rownnz) * mjm.nv + m.efm_K_colind
+    if not np.all(efm_k_keys[:-1] < efm_k_keys[1:]) and np.unique(efm_k_keys).size != efm_k_keys.size:
+      raise ValueError("efm_K_colind must have unique column indices within each row.")
   has_stretch_or_interp = any(
     not mjm.flex_rigid[f]
     and (

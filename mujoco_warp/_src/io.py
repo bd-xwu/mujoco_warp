@@ -598,6 +598,21 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   if mapped_lower_K != total_lower_K:
     return empty
 
+  # Verify column-subset and sortedness invariants relied on by _eff_chol_factor.
+  for p_blk in range(nb):
+    ra0 = int(L_rowadr[3 * p_blk])
+    nob = int(L_rownnz[3 * p_blk]) - 1
+    p_cols = L_colind[ra0 : ra0 + nob]
+    assert np.all(p_cols[:-1] < p_cols[1:]), "efm_L row columns must be strictly increasing"
+    p_blk_set = set(int(c) for c in p_cols[::3])
+    for k in range(int(BT_adr[p_blk]), int(BT_adr[p_blk + 1])):
+      off = int(BT_off[k])
+      if off > 0:
+        qa0 = int(L_rowadr[3 * int(BT_row[k])])
+        q_cols = L_colind[qa0 : qa0 + off]
+        assert np.all(q_cols[:-1] < q_cols[1:]), "efm_L ancestor columns must be strictly increasing"
+        assert all(int(c) in p_blk_set for c in q_cols[::3]), "efm_L ancestor columns must be a subset of child columns"
+
   # Partition lower-triangular 3x3 blocks into independent contiguous components.
   min_col = np.array([int(L_colind[L_rowadr[3 * r_blk]]) // 3 for r_blk in range(nb)], dtype=np.int32)
   suf_min = np.minimum.accumulate(min_col[::-1])[::-1]
@@ -1049,23 +1064,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_flex_selfcollide = bool(
     mjm.nflex > 0 and np.any((mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0))
   )
-  has_flex_flex_collide = False
-  for f1 in range(mjm.nflex):
-    if mjm.flex_bvhadr[f1] < 0:
-      continue
-    for f2 in range(f1 + 1, mjm.nflex):
-      if mjm.flex_bvhadr[f2] < 0:
-        continue
-      if (mjm.flex_contype[f1] & mjm.flex_conaffinity[f2]) or (mjm.flex_contype[f2] & mjm.flex_conaffinity[f1]):
-        has_flex_flex_collide = True
-        break
-    if has_flex_flex_collide:
-      break
-  m.has_flex_flex_collide = has_flex_flex_collide
+  m.has_flex_flex_collide = sum(1 for f in range(mjm.nflex) if mjm.flex_bvhadr[f] >= 0) >= 2
   if mjm.nflex > 0 and mjm.ngeom > 0:
-    flex_ct_or = int(np.bitwise_or.reduce(mjm.flex_contype))
-    flex_ca_or = int(np.bitwise_or.reduce(mjm.flex_conaffinity))
-    geom_compat = ((mjm.geom_contype & flex_ca_or) != 0) | ((mjm.geom_conaffinity & flex_ct_or) != 0)
     is_plane = mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE
     is_elem_geom = np.isin(
       mjm.geom_type,
@@ -1078,8 +1078,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         mujoco.mjtGeom.mjGEOM_MESH,
       ),
     )
-    m.flex_plane_id = np.nonzero(is_plane & geom_compat)[0].astype(np.int32)
-    m.flex_geom_id = np.nonzero(is_elem_geom & geom_compat)[0].astype(np.int32)
+    m.flex_plane_id = np.nonzero(is_plane)[0].astype(np.int32)
+    m.flex_geom_id = np.nonzero(is_elem_geom)[0].astype(np.int32)
   else:
     m.flex_plane_id = np.zeros(0, dtype=np.int32)
     m.flex_geom_id = np.zeros(0, dtype=np.int32)
@@ -2252,8 +2252,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_vert_rodelem = flex_vert_rodelem
 
   # M_tile_colmask/M_tile_offdiag: static tile pattern of M (plus discrete efm_K and rod twist).
-  use_tile32 = mjm.nv > types.SPARSE_CHOLESKY_TILE32_DIM and mjm.nflex > 0 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-  tile = types.TILE_SIZE_CHOLESKY_SPARSE_LARGE if use_tile32 else types.TILE_SIZE_JTDAJ_DENSE
+  tile = _sparse_tile_size(mjm)
+  m.M_tile_size = tile
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
@@ -2545,6 +2545,13 @@ def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
   return tuple(lanes)
 
 
+def _sparse_tile_size(mjm: mujoco.MjModel) -> int:
+  """Returns the sparse-tile Cholesky block size (16 or 32) chosen at put_model."""
+  if mjm.nv > types.SPARSE_CHOLESKY_TILE32_DIM and mjm.nflex > 0 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+    return types.TILE_SIZE_CHOLESKY_SPARSE_LARGE
+  return types.TILE_SIZE_JTDAJ_DENSE
+
+
 def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):
   def round_up(x, multiple):
     return ((x + multiple - 1) // multiple) * multiple
@@ -2557,7 +2564,7 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
     tile_size = types.TILE_SIZE_JTDAJ_DENSE
   njmax_padded = round_up(njmax, tile_size)
   nv = mjm.nv
-  if nv > types.SPARSE_CHOLESKY_TILE32_DIM and mjm.nflex > 0 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+  if _sparse_tile_size(mjm) == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE:
     nv_padded = round_up(nv + 1, types.TILE_SIZE_CHOLESKY_SPARSE_LARGE)
   elif nv > types.H_ONE_TILE_MAX:
     # the blocked Cholesky's tiles, and its augmented row for Newton

@@ -5597,30 +5597,29 @@ def passive(m: Model, d: Data):
   )
 
   if not (dsbl_spring and dsbl_damper):
-    if m.has_flex_edge_stiff_damp:
-      wp.launch(
-        _spring_damper_flexedge_passive(m.nv if det_atomics else 0, det_atomics),
-        dim=(d.nworld, m.nflexedge),
-        inputs=[
-          m.flexedge_length0,
-          m.flex_edgestiffness,
-          m.flex_edgedamping,
-          m.flexedge_rigid,
-          m.flexedge_J_rownnz,
-          m.flexedge_J_rowadr,
-          m.flexedge_J_colind,
-          m.flex_edgeflexid,
-          d.flexedge_J,
-          d.flexedge_length,
-          d.flexedge_velocity,
-          dsbl_spring,
-          dsbl_damper,
-        ],
-        outputs=[
-          d.qfrc_spring,
-          d.qfrc_damper,
-        ],
-      )
+    wp.launch(
+      _spring_damper_flexedge_passive(m.nv if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.nflexedge),
+      inputs=[
+        m.flexedge_length0,
+        m.flex_edgestiffness,
+        m.flex_edgedamping,
+        m.flexedge_rigid,
+        m.flexedge_J_rownnz,
+        m.flexedge_J_rowadr,
+        m.flexedge_J_colind,
+        m.flex_edgeflexid,
+        d.flexedge_J,
+        d.flexedge_length,
+        d.flexedge_velocity,
+        dsbl_spring,
+        dsbl_damper,
+      ],
+      outputs=[
+        d.qfrc_spring,
+        d.qfrc_damper,
+      ],
+    )
     if m.nflexrodhinge > 0:
       eval_rod_chains(m, d)
       wp.launch(

@@ -6416,7 +6416,7 @@ def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = Tr
       det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
       direct_compact_contact = use_direct_compact_contact_j(m, d)
       # Grid-stride contact pass sizing shared by sparse rigid and dense flex Jacobian kernels.
-      ncontact_per_pass = min(d.naconmax, 1024 * wp.get_device().sm_count) if wp.get_device().is_cuda else d.naconmax
+      ncontact_per_pass = min(d.naconmax, 1024 * d.nacon.device.sm_count) if d.nacon.device.is_cuda else d.naconmax
       ncontact_stride = max(ncontact_per_pass, 1)
       if m.is_sparse and not direct_compact_contact:
         if has_flex:

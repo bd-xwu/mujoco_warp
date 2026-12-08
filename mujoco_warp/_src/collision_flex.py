@@ -21,6 +21,7 @@ import warp as wp
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
@@ -62,6 +63,18 @@ _FLEX_BVH_MAX_SPLIT_DEPTH: int = 4
 _FLEX_CONTACT_DEDUP_TOLERANCE: float = 1e-3
 
 _vec_bvh_stack = wp.types.vector(length=_FLEX_BVH_STACK_SIZE, dtype=int)
+# TODO(team): remove version check once warp-lang >= 1.19 is required.
+_CAPTURE_IF_SORT_SUPPORTED = util_pkg.check_version("warp-lang>=1.19", installed=wp.__version__)
+
+
+def _can_capture_if(m: Model, cond: wp.array, requires_sort: bool = False) -> bool:
+  """Whether wp.capture_if should emit a CUDA conditional graph node (skipping eager host syncs)."""
+  return (
+    bool(m.opt.graph_conditional)
+    and cond.device.is_cuda
+    and cond.device.is_capturing
+    and (not requires_sort or _CAPTURE_IF_SORT_SUPPORTED)
+  )
 
 
 @wp.func
@@ -3835,7 +3848,7 @@ def _filter_and_write_contacts_body(
       ],
     )
 
-    if m.opt.graph_conditional and wp.get_device().is_cuda:
+    if _can_capture_if(m, ws.flex_num_groups, requires_sort=True):
       wp.capture_if(
         ws.flex_num_groups,
         on_true=_run_filter_flex_fps,
@@ -3917,7 +3930,7 @@ def _filter_and_write_contacts(
   enable_fps: bool = False,
 ):
   """Deduplicates candidates, optionally applies FPS filtering, and writes contacts to d.contact."""
-  if m.opt.graph_conditional and wp.get_device().is_cuda:
+  if _can_capture_if(m, ws.ncand, requires_sort=True):
     wp.capture_if(ws.ncand, on_true=_filter_and_write_contacts_body, m=m, d=d, ws=ws, enable_fps=enable_fps)
   else:
     _filter_and_write_contacts_body(m, d, ws, enable_fps=enable_fps)
@@ -4347,7 +4360,7 @@ def _flex_bvh_collision(
   )
 
   workspace_verts = wp.empty(d.naconmax * 8, dtype=wp.vec3)
-  if m.opt.graph_conditional and wp.get_device().is_cuda:
+  if _can_capture_if(m, d.ncollision):
     wp.capture_if(
       d.ncollision,
       on_true=_run_flex_narrowphase,

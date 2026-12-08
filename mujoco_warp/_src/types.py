@@ -1770,14 +1770,14 @@ class Model:
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
-    has_flex_flex_collide: whether any pair of distinct flexes can collide
+    has_flex_flex_collide: whether at least two flexes have dynamic BVHs
     has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_passive: whether any flex has passive contact enabled
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
-    has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping
-    has_flex_elasticity: whether any non-interpolated flex has element stiffness
-    has_flex_2d_bending: whether any non-interpolated 2D flex has bending data
+    has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping at put_model
+    has_flex_elasticity: whether any non-interpolated flex has element stiffness at put_model
+    has_flex_2d_bending: whether any non-interpolated 2D flex has bending data at put_model
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
@@ -1895,6 +1895,7 @@ class Model:
     qLD_level_offsets: tuple of start offsets for each level
     M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
+    M_tile_size: tile width (16 or 32) used for M_tile_colmask and sparse-tile Newton Cholesky
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
     M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
@@ -1910,8 +1911,8 @@ class Model:
     flex_edgeflexid: maps each edge index directly to its flexid            (nflexedge,)
     flex_shellflexid: maps each shell index directly to its flexid          (nflexshelldata,)
     flex_vertflexid: maps each vertex index directly to its flexid          (nflexvert,)
-    flex_plane_id: plane geom ids eligible to collide with flex             (nflexplane,)
-    flex_geom_id: non-plane geom ids eligible to collide with flex          (nflexgeom,)
+    flex_plane_id: plane geom ids for flex collision                        (nflexplane,)
+    flex_geom_id: non-plane geom ids eligible by type for flex collision    (nflexgeom,)
     flex_shelladr: maps each flex to its start shell index                  (nflex,)
     flex_faceadr: maps each flex to its start face index                    (nflex,)
     flex_simple: whether all vertices of flex are on simple bodies          (nflex,)
@@ -2529,6 +2530,7 @@ class Model:
   qLD_level_offsets: array("nqLD_level_offsets", int)
   M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
+  M_tile_size: int  # tile width (16 or 32) used for M_tile_colmask and sparse-tile Newton Cholesky
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
   M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped

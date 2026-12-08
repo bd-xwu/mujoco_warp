@@ -3091,20 +3091,24 @@ def _eff_mul_m(check_skip: bool, has_csr: bool):
     if wp.static(check_skip):
       if skip_in[worldid]:
         return
-    acc = efm_diag_in[worldid, dofid] * vec_in[worldid, dofid]
+    acc = float(0.0)
     start = M_mulm_rowadr[dofid]
     end = M_mulm_rowadr[dofid + 1]
     for k in range(start, end):
       col, madr = support.mul_m_indices(M_mulm_entry[k])
       acc += M_in[worldid, madr] * vec_in[worldid, col]
+    acc += efm_diag_in[worldid, dofid] * vec_in[worldid, dofid]
     if wp.static(has_csr):
       rownnz = efm_K_rownnz[dofid]
       if rownnz > 0:
         rowadr = efm_K_rowadr[dofid]
+        # Accumulate CSR sum separately so large canceling stiffness entries do not cancel M * vec.
+        csr_sum = float(0.0)
         for j in range(rownnz):
           adr = rowadr + j
           col = efm_K_colind[adr]
-          acc += efm_K_val_in[worldid, adr] * vec_in[worldid, col]
+          csr_sum += efm_K_val_in[worldid, adr] * vec_in[worldid, col]
+        acc += csr_sum
     res_out[worldid, dofid] = acc
 
   return kernel
@@ -5044,9 +5048,12 @@ def _eff_pcg_fused_tiled(
         rownnz = efm_K_rownnz[dofid]
         if rownnz > 0:
           rowadr = efm_K_rowadr[dofid]
+          # Accumulate CSR sum separately to preserve float32 accuracy against canceling stiffness.
+          csr_sum = float(0.0)
           for j in range(rownnz):
             adr = rowadr + j
-            ap += efm_K_val_in[worldid, adr] * efm_p_out[worldid, efm_K_colind[adr]]
+            csr_sum += efm_K_val_in[worldid, adr] * efm_p_out[worldid, efm_K_colind[adr]]
+          ap += csr_sum
         if wp.static(enable_sleep):
           if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
             ap = 0.0

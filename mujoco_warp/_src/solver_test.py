@@ -30,6 +30,7 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
@@ -4730,7 +4731,7 @@ class CompactSolverTest(parameterized.TestCase):
       xml=xml_template.format(integrator="discrete"), nworld=nworld, qvel_noise=0.05, nconmax=512, njmax=1024
     )
     self.assertGreater(m.nv, 576)
-    self.assertEqual(solver._use_multi_cta_cholesky(m, d), wp.get_device().is_cuda)
+    self.assertEqual(solver._use_multi_cta_cholesky(m, d), d.qacc.device.is_cuda)
 
     # Euler flex with nv > 576 must stay on 1-CTA sparse-tile Cholesky.
     _, _, m_euler, d_euler = test_data.fixture(xml=xml_template.format(integrator="Euler"), nworld=1)
@@ -4742,9 +4743,11 @@ class CompactSolverTest(parameterized.TestCase):
       qvel_np[1] *= 1.5
       d.qvel.assign(qvel_np)
 
+    # Force multi-CTA path so _chol_rl_* kernels execute in CPU CI as well as GPU.
     d.qacc.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
-    mjw.forward(m, d)
+    with mock.patch.object(solver, "_use_multi_cta_cholesky", return_value=True):
+      mjw.forward(m, d)
     qacc_rl = d.qacc.numpy().copy()
     qacc_smooth_rl = d.qacc_smooth.numpy().copy()
 
@@ -4828,6 +4831,8 @@ class CompactSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
     self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   def test_use_eff_solve_newton_general_csr_and_fluid(self):
     """use_eff_solve_newton handles general CSR and falls back for fluid or disabled passive."""
     base_xml = """
@@ -4875,6 +4880,275 @@ class CompactSolverTest(parameterized.TestCase):
       xml=base_xml.format(opt="", flags='spring="disable" damper="disable"'), nworld=1
     )
     self.assertFalse(solver.use_eff_solve_newton(m_nopass, d_nopass))
+
+  def test_multi_cta_cholesky_couplings_and_eff_solve(self):
+    """Multi-CTA RL Cholesky handles tendon, actuator, efm_con couplings and eff_solve_newton."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton" jacobian="sparse" timestep="0.005" tolerance="1e-10">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <body name="b0" pos="-0.3 0 0.2">
+          <joint name="j0" type="slide" axis="0 0 1"/>
+          <geom size="0.03" mass="0.5"/>
+          <site name="s0" pos="0 0 0"/>
+        </body>
+        <flexcomp name="cloth" type="grid" dim="2" count="6 6 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.008" radius="0.01" mass="1.0">
+          <contact condim="3" selfcollide="none" passive="true"/>
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+        <body name="b1" pos="0.4 0 0.2">
+          <joint name="j1" type="slide" axis="0 0 1"/>
+          <geom size="0.03" mass="0.5"/>
+          <site name="s1" pos="0 0 0"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial stiffness="200" damping="1.0" springlength="0.6">
+          <site site="s0"/>
+          <site site="s1"/>
+        </spatial>
+      </tendon>
+      <actuator>
+        <position joint="j0" kp="50" dampratio="0.2"/>
+        <position joint="j1" kp="50" dampratio="0.2"/>
+      </actuator>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.05, nconmax=256, njmax=512)
+    self.assertGreater(m.nv, 96)
+    self.assertTrue(solver.use_eff_solve_newton(m, d))
+    qpos_np = d.qpos.numpy().copy()
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.4
+    d.qvel.assign(qvel_np)
+
+    # Force multi-CTA path in both eff_solve_newton (_chol_rl_finish_eff) and Newton solver.
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    with mock.patch.object(solver, "_use_multi_cta_cholesky", return_value=True):
+      mjw.forward(m, d)
+      # Verify eff_solve_newton builds efm_con only once when efm_con=None.
+      qacc_eff = wp.full((2, m.nv), wp.inf, dtype=float)
+      with mock.patch.object(derivative, "build_efm_contact", wraps=derivative.build_efm_contact) as build_spy:
+        solver.eff_solve_newton(m, d, qacc_eff)
+        self.assertEqual(build_spy.call_count, 1)
+    qacc_rl = d.qacc.numpy().copy()
+    qacc_smooth_rl = d.qacc_smooth.numpy().copy()
+    np.testing.assert_allclose(qacc_eff.numpy(), qacc_smooth_rl, atol=1e-6, rtol=1e-6)
+
+    # Compare against 1-CTA sparse-tile Cholesky.
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    with mock.patch.object(solver, "_use_multi_cta_cholesky", return_value=False):
+      mjw.forward(m, d)
+    np.testing.assert_allclose(qacc_rl, d.qacc.numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qacc_smooth_rl, d.qacc_smooth.numpy(), atol=1e-4, rtol=1e-4)
+
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc_smooth_rl[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+      np.testing.assert_allclose(qacc_rl[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc_rl[0], qacc_rl[1]))
+
+  def test_sparse_tile_multiword_and_col_list(self):
+    """Multi-word symbolic Cholesky with EMIT_COL_LIST and mark_sparse_row_tiles match reference."""
+    nworld = 2
+    ntiles = 70
+    nwords = 2
+    tile_size = 16
+
+    # Build distinct multi-word structural column masks crossing the 64-tile word boundary.
+    init_col_np = np.zeros((nworld, ntiles, nwords), dtype=np.uint64)
+    init_off_np = np.zeros((nworld, ntiles), dtype=np.int32)
+    edges_per_world = [
+      [(2, 65), (10, 67), (65, 69)],
+      [(5, 66), (66, 68), (1, 15)],
+    ]
+    for w, edges in enumerate(edges_per_world):
+      for lo, hi in edges:
+        init_col_np[w, hi, lo // 64] |= np.uint64(1) << np.uint64(lo % 64)
+    init_off_np[0, 10] = 1
+    init_off_np[1, 66] = 1
+
+    done = wp.zeros((nworld,), dtype=bool)
+    nefc = wp.zeros((nworld,), dtype=int)
+    row_mask = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
+    col_mask = wp.array(init_col_np, dtype=wp.uint64)
+    tile_is_diag = wp.array(init_off_np, dtype=int)
+    col_cnt = wp.full((nworld, ntiles), -1, dtype=int)
+    col_list = wp.full((nworld, ntiles, ntiles), -1, dtype=int)
+    wp.launch(
+      solver._symbolic_h_tile_cholesky(ntiles, False, False, True, True),
+      dim=nworld,
+      inputs=[done, wp.empty((0, 0, 0), dtype=int), nefc, nefc],
+      outputs=[row_mask, col_mask, tile_is_diag, col_cnt, col_list],
+    )
+
+    col_mask_np = col_mask.numpy()
+    row_mask_np = row_mask.numpy()
+    col_cnt_np = col_cnt.numpy()
+    col_list_np = col_list.numpy()
+    for w in range(nworld):
+      # Reference reverse symbolic Cholesky in arbitrary-precision Python ints.
+      ref_col = [int(init_col_np[w, t, 0]) | (int(init_col_np[w, t, 1]) << 64) for t in range(ntiles)]
+      ref_row = [0] * ntiles
+      for tk in range(ntiles - 1, -1, -1):
+        m_bits = ref_col[tk]
+        if m_bits:
+          parent = m_bits.bit_length() - 1
+          ref_col[parent] |= m_bits & ((1 << parent) - 1)
+          tmp = m_bits
+          while tmp:
+            lsb = tmp & -tmp
+            ti = lsb.bit_length() - 1
+            ref_row[ti] |= 1 << tk
+            tmp ^= lsb
+      for tk in range(ntiles):
+        got_col = int(col_mask_np[w, tk, 0]) | (int(col_mask_np[w, tk, 1]) << 64)
+        got_row = int(row_mask_np[w, tk, 0]) | (int(row_mask_np[w, tk, 1]) << 64)
+        self.assertEqual(got_col, ref_col[tk])
+        self.assertEqual(got_row, ref_row[tk])
+        expected_tiles = [ti for ti in range(tk) if (ref_col[tk] >> ti) & 1]
+        self.assertEqual(int(col_cnt_np[w, tk]), len(expected_tiles))
+        np.testing.assert_array_equal(col_list_np[w, tk, : len(expected_tiles)], expected_tiles)
+
+    # Verify NWORDS=1 vs NWORDS=2 parity and word-1 marking in tendon, actuator, and efmcon markers.
+    cols_w0 = np.array([1, 3, 18, 40], dtype=np.int32)
+    vals_w0 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    ten_marks = []
+    act_marks = []
+    con_marks = []
+    for nw in (1, 2):
+      # Tendon
+      cm = wp.zeros((1, ntiles, nw), dtype=wp.uint64)
+      od = wp.zeros((1, ntiles), dtype=int)
+      wp.launch(
+        solver._mark_h_tile_pattern_tendon(nw, False, False, tile_size),
+        dim=(1, 1),
+        inputs=[
+          wp.array([len(cols_w0)], dtype=int),
+          wp.array([0], dtype=int),
+          wp.array(cols_w0, dtype=int),
+          wp.array([vals_w0], dtype=float),
+          wp.array([[1.0]], dtype=float),
+          wp.zeros((1,), dtype=bool),
+          wp.zeros((1,), dtype=int),
+          wp.zeros((1,), dtype=int),
+        ],
+        outputs=[cm, od],
+      )
+      ten_marks.append((cm.numpy(), od.numpy()))
+      # Actuator
+      cm = wp.zeros((1, ntiles, nw), dtype=wp.uint64)
+      od = wp.zeros((1, ntiles), dtype=int)
+      wp.launch(
+        solver._mark_h_tile_pattern_actuator(nw, False, False, tile_size),
+        dim=(1, 1),
+        inputs=[
+          wp.array([[len(cols_w0)]], dtype=int),
+          wp.array([[0]], dtype=int),
+          wp.array([cols_w0], dtype=int),
+          wp.array([vals_w0], dtype=float),
+          wp.array([[1.0]], dtype=float),
+          wp.zeros((1,), dtype=bool),
+          wp.zeros((1,), dtype=int),
+          wp.zeros((1,), dtype=int),
+        ],
+        outputs=[cm, od],
+      )
+      act_marks.append((cm.numpy(), od.numpy()))
+      # efm_con
+      cm = wp.zeros((1, ntiles, nw), dtype=wp.uint64)
+      od = wp.zeros((1, ntiles), dtype=int)
+      wp.launch(
+        solver._mark_h_tile_pattern_efmcon(nw, False, False, tile_size),
+        dim=1,
+        inputs=[
+          1,
+          wp.array([0], dtype=int),
+          wp.array([1], dtype=int),
+          wp.array([cols_w0], dtype=int),
+          wp.array([vals_w0], dtype=float),
+          wp.array([1.0], dtype=float),
+          wp.array([len(cols_w0)], dtype=int),
+          wp.zeros((1,), dtype=bool),
+          wp.zeros((1,), dtype=int),
+          wp.zeros((1,), dtype=int),
+        ],
+        outputs=[cm, od],
+      )
+      con_marks.append((cm.numpy(), od.numpy()))
+    for pair in (ten_marks, act_marks, con_marks):
+      np.testing.assert_array_equal(pair[0][0][..., 0], pair[1][0][..., 0])
+      np.testing.assert_array_equal(pair[1][0][..., 1], 0)
+      np.testing.assert_array_equal(pair[0][1], pair[1][1])
+
+    # Cross-word (>64 tile) coupling sets bit in word 1 and word 0.
+    cols_hi = np.array([17, 65 * tile_size + 1, 67 * tile_size + 2], dtype=np.int32)
+    vals_hi = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    cm = wp.zeros((1, ntiles, 2), dtype=wp.uint64)
+    od = wp.zeros((1, ntiles), dtype=int)
+    wp.launch(
+      solver._mark_h_tile_pattern_tendon(2, False, False, tile_size),
+      dim=(1, 1),
+      inputs=[
+        wp.array([3], dtype=int),
+        wp.array([0], dtype=int),
+        wp.array(cols_hi, dtype=int),
+        wp.array([vals_hi], dtype=float),
+        wp.array([[1.0]], dtype=float),
+        wp.zeros((1,), dtype=bool),
+        wp.zeros((1,), dtype=int),
+        wp.zeros((1,), dtype=int),
+      ],
+      outputs=[cm, od],
+    )
+    cm_hi = cm.numpy()[0]
+    self.assertEqual(int(cm_hi[65, 0]), 1 << 1)
+    self.assertEqual(int(cm_hi[67, 0]), 1 << 1)
+    self.assertEqual(int(cm_hi[67, 1]), 1 << (65 - 64))
+
+  def test_flip_solver_cg_to_newton_tile_size(self):
+    """Switching a CG-built large flex (nv_pad % 32 == 0) to Newton preserves 16-wide tile masks."""
+    xml = """
+    <mujoco>
+      <option integrator="Euler" solver="CG" jacobian="sparse" timestep="0.005" tolerance="1e-10">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="cloth" type="grid" dim="2" count="16 10 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.015" radius="0.01" mass="1.0">
+          <contact condim="3" selfcollide="none"/>
+          <elasticity young="1e3"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=1, qvel_noise=0.05, nconmax=256, njmax=1024)
+    self.assertEqual(m.nv, 480)
+    self.assertEqual(m.nv_pad % 32, 0)
+    self.assertEqual(m.M_tile_size, types.TILE_SIZE_JTDAJ_DENSE)
+    self.assertEqual(m.M_tile_colmask.shape[0], m.nv_pad // types.TILE_SIZE_JTDAJ_DENSE)
+
+    m.opt.solver = types.SolverType.NEWTON
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    mjm_nwt = copy.copy(mjm)
+    mjm_nwt.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
+    mjd_nwt = mujoco.MjData(mjm_nwt)
+    mjd_nwt.qpos[:] = d.qpos.numpy()[0]
+    mjd_nwt.qvel[:] = d.qvel.numpy()[0]
+    mujoco.mj_forward(mjm_nwt, mjd_nwt)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd_nwt.qacc, atol=1e-3, rtol=1e-2)
 
 
 if __name__ == "__main__":

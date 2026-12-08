@@ -83,16 +83,9 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
   )
 
 
-def _sparse_tile_size(m: types.Model) -> int:
-  """Returns the block size (16 or 32) for sparse-tile Cholesky."""
-  if m.nv > types.SPARSE_CHOLESKY_TILE32_DIM and m.nflex > 0 and m.nv_pad % types.TILE_SIZE_CHOLESKY_SPARSE_LARGE == 0:
-    return types.TILE_SIZE_CHOLESKY_SPARSE_LARGE
-  return types.TILE_SIZE_JTDAJ_DENSE
-
-
-def _sparse_cholesky_block_dim(m: types.Model, tile_size: int) -> int:
+def _sparse_cholesky_block_dim(m: types.Model) -> int:
   """Returns the sparse-tile Cholesky CTA size (keeps 16x16 rigid models on the blocked dim)."""
-  if tile_size == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE or m.nflex > 0:
+  if m.M_tile_size == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE or m.nflex > 0:
     return m.block_dim.update_gradient_cholesky_sparse
   return m.block_dim.update_gradient_cholesky_blocked
 
@@ -103,8 +96,8 @@ def _use_multi_cta_cholesky(m: types.Model, d: types.Data) -> bool:
     d.nworld <= 16
     and m.nv > 576
     and m.opt.integrator == types.IntegratorType.DISCRETE
-    and _sparse_tile_size(m) == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE
-    and wp.get_device().is_cuda
+    and m.M_tile_size == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE
+    and d.qacc.device.is_cuda
   )
 
 
@@ -157,7 +150,7 @@ def create_solver_context(
       hfactor = h
     else:
       hfactor = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
-    ntiles = nv_pad // _sparse_tile_size(m)
+    ntiles = nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
     # H tiles follow from M (plus static discrete metric terms) and sparse J/metric terms;
     # compacted solves run on a dense model and detect them from H
@@ -6068,7 +6061,7 @@ def _prepare_cholesky_sparse_tiles(
   h_col_list: Optional[wp.array3d[int]] = None,
 ):
   """Computes h tile sparsity, runs symbolic tile Cholesky, and fills hfactor and h_rhs_work."""
-  tile_size = _sparse_tile_size(m)
+  tile_size = m.M_tile_size
   ntiles = m.nv_pad // tile_size
   # the change counts are only read when skipping, so d.nefc stands in for them otherwise
   if quad_changed is None:
@@ -6291,8 +6284,8 @@ def _cholesky_factorize_solve(
         block_dim=m.block_dim.update_gradient_cholesky_blocked,
       )
   else:
-    tile_size = _sparse_tile_size(m)
-    sparse_block_dim = _sparse_cholesky_block_dim(m, tile_size)
+    tile_size = m.M_tile_size
+    sparse_block_dim = _sparse_cholesky_block_dim(m)
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     _prepare_cholesky_sparse_tiles(
@@ -6577,6 +6570,8 @@ def eff_solve_newton(
   skip: Optional[wp.array] = None,
 ):
   """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization."""
+  if efm_con is None and passive.flex_passive_contact(m):
+    efm_con = derivative.build_efm_contact(m, d)
   nworld = d.nworld
   nv = m.nv
   nv_pad = m.nv_pad
@@ -6620,8 +6615,8 @@ def eff_solve_newton(
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
   else:
-    tile_size = _sparse_tile_size(m)
-    sparse_block_dim = _sparse_cholesky_block_dim(m, tile_size)
+    tile_size = m.M_tile_size
+    sparse_block_dim = _sparse_cholesky_block_dim(m)
     ntiles = nv_pad // tile_size
     nwords = (ntiles + 63) // 64
     h_row_mask = wp.empty((nworld, ntiles, nwords), dtype=wp.uint64)

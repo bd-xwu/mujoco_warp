@@ -53,11 +53,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _SPARSE_BLOCK_CHOLESKY_DIM = 96
 
-
-def _sparse_cholesky_tile_size(m: types.Model) -> int:
-  return types.sparse_cholesky_tile_size(m.nv, m.is_sparse, m.opt.solver)
-
-
 # Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
 # version decides: the installed distribution can be another Warp than the one on the path.
 _CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
@@ -141,15 +136,16 @@ def create_solver_context(
       hfactor = h
     else:
       hfactor = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
-    tile_size = _sparse_cholesky_tile_size(m)
-    ntiles = nv_pad // tile_size
+    ntiles = nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
-    # H tiles follow structurally from M, sparse J, and discrete metric terms; compacted solves
-    # run on a dense model and detect tiles from H (and 1D rod twist falls back to H detection).
+    # H tiles follow structurally from M, sparse J, and discrete metric terms; compacted solves,
+    # 1D rod twist, or discrete models without folded efm_K fall back to H detection.
     structural = (
-      alloc_sparse_tiles and m.is_sparse and (m.opt.integrator != types.IntegratorType.DISCRETE or m.nflexrodedge == 0)
+      alloc_sparse_tiles
+      and m.is_sparse
+      and (m.opt.integrator != types.IntegratorType.DISCRETE or (m.nflexrodedge == 0 and (m.nefmK == 0 or m.M_tile_has_efmK)))
     )
-    alloc_multi_block = alloc_sparse_tiles and nv > types.CHOLESKY_LARGE_DIM
+    alloc_multi_block = alloc_sparse_tiles and m.M_tile_size == types.TILE_SIZE_CHOLESKY_LARGE
     h_tile_nz = wp.empty((nworld, ntiles, ntiles), dtype=int) if alloc_sparse_tiles and not structural else None
     h_row_mask = wp.empty((nworld, ntiles, nwords), dtype=wp.uint64) if alloc_sparse_tiles else None
     h_col_mask = wp.empty((nworld, ntiles, nwords), dtype=wp.uint64) if alloc_sparse_tiles else None
@@ -5921,7 +5917,7 @@ def _symbolic_cholesky_sparse_tiles(
   include_efc: bool = True,
 ):
   """Computes H tile sparsity masks and runs symbolic tile Cholesky."""
-  tile_size = _sparse_cholesky_tile_size(m)
+  tile_size = m.M_tile_size
   ntiles = m.nv_pad // tile_size
   if quad_changed is None:
     quad_changed = d.nefc
@@ -6093,7 +6089,7 @@ def _prepare_cholesky_sparse_tiles(
   sym_stream: Optional[wp.Stream] = None,
 ):
   """Computes h tile sparsity, runs symbolic tile Cholesky, and fills hfactor and h_rhs_work."""
-  tile_size = _sparse_cholesky_tile_size(m)
+  tile_size = m.M_tile_size
   if quad_changed is None:
     quad_changed = d.nefc
   if state_changed is None:
@@ -6231,7 +6227,7 @@ def _cholesky_factorize_solve(
         block_dim=m.block_dim.update_gradient_cholesky_blocked,
       )
   else:
-    tile_size = _sparse_cholesky_tile_size(m)
+    tile_size = m.M_tile_size
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     _prepare_cholesky_sparse_tiles(
@@ -6499,14 +6495,20 @@ def eff_solve_newton(
   skip: Optional[wp.array] = None,
   ctx: Optional[SolverContext] = None,
 ):
-  """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization."""
+  """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization.
+
+  When ``ctx`` is provided, its Hessian and sparse-tile buffers are reused as
+  scratch. Callers must only pass ``ctx`` before ``solve()`` (which rebuilds
+  ``ctx.h`` in ``_update_gradient`` before any incremental ``skip_unchanged``
+  factor reuse), not mid-solve.
+  """
   nworld = d.nworld
   nv = m.nv
   nv_pad = m.nv_pad
   # Build passive contact metric rows once on the main stream before forking sym_stream
   if efm_con is None and passive.flex_passive_contact(m):
     efm_con = derivative.build_efm_contact(m, d)
-  use_multiblock = nv > types.CHOLESKY_LARGE_DIM and not m.M_tile_full
+  use_multiblock = m.M_tile_size == types.TILE_SIZE_CHOLESKY_LARGE and not m.M_tile_full
   done = skip if (skip is not None and use_multiblock) else wp.zeros((nworld,), dtype=bool)
   h = (
     ctx.h if (ctx is not None and ctx.h.shape == (nworld, nv_pad, nv_pad)) else wp.empty((nworld, nv_pad, nv_pad), dtype=float)
@@ -6516,10 +6518,10 @@ def eff_solve_newton(
   use_sparse_tiles = nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   sym_stream = None
   if use_sparse_tiles:
-    tile_size = _sparse_cholesky_tile_size(m)
+    tile_size = m.M_tile_size
     ntiles = nv_pad // tile_size
     nwords = (ntiles + 63) // 64
-    structural = m.is_sparse and m.nflexrodedge == 0
+    structural = m.is_sparse and m.nflexrodedge == 0 and (m.nefmK == 0 or m.M_tile_has_efmK)
     reuse_ctx = ctx is not None and ctx.h_row_mask is not None and ctx.h_row_mask.shape == (nworld, ntiles, nwords)
     h_tile_nz = (
       None
@@ -6965,6 +6967,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     else:
       smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
   elif m.opt.solver == types.SolverType.NEWTON:
+    # Build passive contact metric rows once on the main stream before forking sym_stream
+    if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
+      ctx.efm_con = derivative.build_efm_contact(m, d)
     # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
     sym_stream = None
     if m.nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full and ctx.h_tile_nz is None:
@@ -9168,6 +9173,8 @@ def solve_compact(m: types.Model, d: types.Data):
     nv=nvp,
     nv_pad=nvp,
     is_sparse=False,
+    M_tile_size=types.TILE_SIZE_JTDAJ_DENSE,
+    M_tile_has_efmK=False,
     M_tile_full=False,  # describes the uncompacted M
   )
   efc2 = dataclasses.replace(d.efc, J=d.cJ, Ma=d.cMa)

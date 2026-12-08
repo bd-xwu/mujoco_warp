@@ -1125,6 +1125,78 @@ class ContinuousCollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertNotEqual(len(bvh[0]), len(bvh[1]))
 
+  def test_flex_bvh_matches_all_pairs_swept_and_world_done(self):
+    """Verifies BVH traversal matches brute-force with swept motion, rigid flex, and world_done."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing="0.01 0.01 1" radius="0.001" mass="0.05"/>
+          <flexcomp name="patch" type="grid" count="4 4 1" spacing="0.01 0.01 1" radius="0.001" mass="0.02" pos="0.005 0.005 0.005"/>
+          <body name="rigid_shell" pos="0 0 -0.004">
+            <flexcomp name="tray" type="grid" count="4 4 1" spacing="0.015 0.015 1" radius="0.001" rigid="true"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    # Give distinct swept displacements (dfrom != dto) across worlds
+    x_np = d.flexvert_xpos.numpy().copy()
+    dto_np = x_np.copy()
+    va_cloth, vn_cloth = int(mjm.flex_vertadr[0]), int(mjm.flex_vertnum[0])
+    va_patch, vn_patch = int(mjm.flex_vertadr[1]), int(mjm.flex_vertnum[1])
+    dto_np[0, va_cloth : va_cloth + vn_cloth, 2] -= 0.005
+    dto_np[0, va_patch : va_patch + vn_patch, 2] -= 0.007
+    dto_np[1, va_cloth : va_cloth + vn_cloth, 2] -= 0.003
+    dto_np[1, va_patch : va_patch + vn_patch, 0] += 0.006
+    dto = wp.array(dto_np, dtype=wp.vec3, device=d.flexvert_xpos.device)
+    flexflex = (int(cc.FlexPairType.FLEX_VERT_TRI), int(cc.FlexPairType.FLEX_EDGE_EDGE))
+
+    def collect(use_bvh, ws):
+      d.overflow.zero_()
+      ws.ncand.fill_(-1)
+      cc.ipc_discover_candidates(
+        m,
+        d,
+        ws,
+        d.flexvert_xpos,
+        d.flexvert_xpos,
+        dto,
+        3.0 * ipc.IPC_GHAT,
+        ipc.IPC_GHAT,
+        use_bvh=use_bvh,
+      )
+      ncand = ws.ncand.numpy()
+      ctypes = ws.cand_type.numpy()
+      cidxs = ws.cand_idx.numpy()
+      cld0 = ws.cand_ld0.numpy()
+      return [
+        sorted((int(ctypes[w, c]), tuple(cidxs[w, c]), float(cld0[w, c])) for c in range(ncand[w]) if ctypes[w, c] in flexflex)
+        for w in range(2)
+      ]
+
+    ws = ipc._get_ipc_workspace(m, d)
+    ws.world_done.zero_()
+    cc.ipc_update_geom_features(m, d, ws)
+    bvh = collect(True, ws)
+    self.assertEqual(int(np.bitwise_or.reduce(d.overflow.numpy())), 0)
+    brute = collect(False, ws)
+    for w in range(2):
+      self.assertGreater(len(bvh[w]), 0)
+      self.assertEqual(bvh[w], brute[w])
+    for t in flexflex:
+      self.assertTrue(any(c[0] == t for c in bvh[0]))
+
+    # Marking world 0 done skips BVH candidate discovery for world 0 while world 1 still matches
+    ws.world_done.assign(np.array([True, False], dtype=bool))
+    bvh_skip = collect(True, ws)
+    self.assertEqual(len(bvh_skip[0]), 0)
+    self.assertEqual(bvh_skip[1], brute[1])
+
   @parameterized.parameters(1, 2)
   def test_capsule_box_feature_partial_overflow(self, nworld):
     """Verifies capsule/box feature extraction initializes slots up to capacity."""

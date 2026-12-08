@@ -2098,6 +2098,10 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
             if sp < _FLEX_BVH_STACK_SIZE:
               stack[sp] = c1
               sp += 1
+            else:
+              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)):
+                wp.printf("IPC BVH traversal stack overflow (depth >= %u)\n", _FLEX_BVH_STACK_SIZE)
+              wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))
             node = c0
           elif hit0:
             node = c0
@@ -2261,6 +2265,10 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
             if sp < _FLEX_BVH_STACK_SIZE:
               stack[sp] = c1
               sp += 1
+            else:
+              if wp.static(bool(warn_overflow & OverflowType.BROADPHASE)):
+                wp.printf("IPC BVH traversal stack overflow (depth >= %u)\n", _FLEX_BVH_STACK_SIZE)
+              wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))
             node = c0
           elif hit0:
             node = c0

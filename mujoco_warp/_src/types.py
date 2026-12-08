@@ -41,16 +41,6 @@ TILE_SIZE_JTDAJ_DENSE = 16
 TILE_SIZE_CHOLESKY_LARGE = 32
 CHOLESKY_LARGE_DIM = 256
 
-
-def sparse_cholesky_tile_size(nv: int, is_sparse: bool, solver_type: int) -> int:
-  """Tile size for sparse-tile Newton Cholesky factorization."""
-  return (
-    TILE_SIZE_CHOLESKY_LARGE
-    if (nv > CHOLESKY_LARGE_DIM and is_sparse and solver_type == SolverType.NEWTON)
-    else TILE_SIZE_JTDAJ_DENSE
-  )
-
-
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
@@ -1858,6 +1848,8 @@ class Model:
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
     M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
+    M_tile_size: tile size used to pad nv_pad and build M_tile_colmask
+    M_tile_has_efmK: whether efm_K sparsity was folded into M_tile_colmask
     M_tile_full: M and its fill-in cover every tile of the Newton H, so no tile can be skipped
     qD_fullm_i: D-structure row indices for RNE derivatives
     qD_fullm_j: D-structure column indices for RNE derivatives
@@ -2481,6 +2473,8 @@ class Model:
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
+  M_tile_size: int  # tile size used to pad nv_pad and build M_tile_colmask
+  M_tile_has_efmK: bool  # whether efm_K sparsity was folded into M_tile_colmask
   M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped
   qD_fullm_i: array("nqD_fullm", int)  # D-structure (full square) row indices for RNE derivatives
   qD_fullm_j: array("nqD_fullm", int)  # D-structure (full square) column indices for RNE derivatives

@@ -4544,7 +4544,7 @@ class CompactSolverTest(parameterized.TestCase):
       njmax=128,
     )
     self.assertGreater(m.nv, solver.types.CHOLESKY_LARGE_DIM)
-    self.assertEqual(solver._sparse_cholesky_tile_size(m), solver.types.TILE_SIZE_CHOLESKY_LARGE)
+    self.assertEqual(m.M_tile_size, solver.types.TILE_SIZE_CHOLESKY_LARGE)
 
     qpos_np = d.qpos.numpy().copy()
     qvel_np = d.qvel.numpy().copy()
@@ -4723,8 +4723,7 @@ class CompactSolverTest(parameterized.TestCase):
 
     # Build assembled discrete Hessian and compare structural vs value-detected tile masks
     ctx = solver.create_solver_context(m, d)
-    tile_size = solver._sparse_cholesky_tile_size(m)
-    ntiles = m.nv_pad // tile_size
+    ntiles = m.nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
     done = wp.zeros(nworld, dtype=bool)
     efm_con = derivative.build_efm_contact(m, d)
@@ -4788,6 +4787,313 @@ class CompactSolverTest(parameterized.TestCase):
       wp.capture_launch(capture.graph)
       wp.synchronize()
       np.testing.assert_allclose(qacc_cap.numpy(), qacc_full_np, atol=1e-5, rtol=1e-5)
+
+  def test_newton_runtime_option_flip_large_sparse(self):
+    """Runtime solver/integrator flips and dense nv>256 models respect load-time tile layout."""
+    bodies = "".join(
+      f'<body name="b{i}" pos="{(i % 9) * 0.25} {(i // 9) * 0.25} {0.045 if i in (0, 44) else 0.4}">'
+      f'<freejoint/><geom size="0.05" mass="1.0"/><site name="s{i}"/></body>'
+      for i in range(45)
+    )
+    # Load with CG (nv=270 -> nv_pad=272, M_tile_size=16) and switch to Newton at runtime
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="CG" jacobian="sparse" timestep="0.005" iterations="20" tolerance="1e-10">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          {bodies}
+        </worldbody>
+        <equality><connect site1="s0" site2="s44"/></equality>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.2,
+      nconmax=32,
+      njmax=128,
+    )
+    self.assertEqual(m.nv, 270)
+    self.assertEqual(m.nv_pad, 272)
+    self.assertEqual(m.M_tile_size, types.TILE_SIZE_JTDAJ_DENSE)
+
+    m.opt.solver = SolverType.NEWTON
+    mjm.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
+    self.assertIsNone(solver.create_solver_context(m, d).h_col_list)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc = d.qacc.numpy()
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    for w in range(2):
+      mjd.qpos[:] = qpos_np[w]
+      mjd.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
+
+    # Load a flex model with Euler (M_tile_has_efmK=False) and flip to DISCRETE at runtime
+    mjm_f, mjd_f, m_f, d_f = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler" solver="Newton" jacobian="sparse" timestep="0.005"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <flexcomp name="sheet" type="grid" count="10 10 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.2" dim="2" mass="0.5">
+            <contact selfcollide="none" passive="false"/>
+            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+      qvel_noise=0.1,
+    )
+    self.assertGreater(m_f.nv, types.CHOLESKY_LARGE_DIM)
+    self.assertGreater(m_f.nefmK, 0)
+    self.assertFalse(m_f.M_tile_has_efmK)
+    m_f.opt.integrator = types.IntegratorType.DISCRETE
+    mjm_f.opt.integrator = mujoco.mjtIntegrator.mjINT_DISCRETE
+    # Without folded efm_K in M_tile_colmask, structural masks must fall back to value detection
+    self.assertIsNotNone(solver.create_solver_context(m_f, d_f).h_tile_nz)
+    d_f.qacc.fill_(wp.inf)
+    d_f.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m_f, d_f)
+    mjd_f.qpos[:] = d_f.qpos.numpy()[0]
+    mjd_f.qvel[:] = d_f.qvel.numpy()[0]
+    mujoco.mj_forward(mjm_f, mjd_f)
+    np.testing.assert_allclose(d_f.qacc_smooth.numpy()[0], mjd_f.qacc_smooth, atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(d_f.qacc.numpy()[0], mjd_f.qacc, atol=1e-3, rtol=1e-3)
+
+    # Dense nv > 256 models keep 16-wide tiles and skip multi-block
+    _, _, m_d, d_d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" jacobian="dense" timestep="0.005">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>{bodies}</worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+      nvmax=48,
+    )
+    self.assertFalse(m_d.is_sparse)
+    self.assertEqual(m_d.M_tile_size, types.TILE_SIZE_JTDAJ_DENSE)
+    self.assertIsNone(solver.create_solver_context(m_d, d_d).h_col_list)
+
+  def test_newton_sparse_tiles_multiblock_two_words(self):
+    """End-to-end multi-block Cholesky matches MuJoCo C when ntiles > 64 (NWORDS == 2)."""
+    nbody = 347
+    bodies = "".join(
+      f'<body name="b{i}" pos="{(i % 20) * 0.25} {(i // 20) * 0.25} {0.045 if i in (0, 346) else 0.5}">'
+      f'<freejoint/><geom size="0.05" mass="1.0" contype="{1 if i in (0, 346) else 0}" '
+      f'conaffinity="{1 if i in (0, 346) else 0}"/><site name="s{i}"/></body>'
+      for i in range(nbody)
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="sparse" timestep="0.005" iterations="20" tolerance="1e-10">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="10 10 0.1"/>
+          {bodies}
+        </worldbody>
+        <tendon>
+          <spatial name="t_cross">
+            <site site="s0"/>
+            <site site="s170"/>
+            <site site="s346"/>
+          </spatial>
+        </tendon>
+        <equality>
+          <connect site1="s1" site2="s345"/>
+          <tendon tendon1="t_cross"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.2,
+      nconmax=16,
+      njmax=64,
+    )
+    self.assertEqual(m.M_tile_size, types.TILE_SIZE_CHOLESKY_LARGE)
+    self.assertGreater(m.nv_pad // m.M_tile_size, 64)
+    ctx = solver.create_solver_context(m, d)
+    self.assertEqual(ctx.h_row_mask.shape[2], 2)
+    self.assertIsNotNone(ctx.h_col_list)
+
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= -0.7
+    d.qvel.assign(qvel_np)
+
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertGreater(d.nefc.numpy()[0], 0)
+
+    qacc = d.qacc.numpy()
+    qfrc = d.qfrc_constraint.numpy()
+    qpos_np = d.qpos.numpy()
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+    for w in range(2):
+      mjd.qpos[:] = qpos_np[w]
+      mjd.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
+      np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=_TOLERANCE, rtol=1e-3)
+
+  @parameterized.product(
+    nworld=(1, 2),
+    passive=(False, True),
+  )
+  def test_newton_discrete_constrained_structural_multiblock(self, nworld, passive):
+    """Constrained DISCRETE Newton with structural tiles + efm_K and no-contact eff_solve_newton."""
+    spheres = "".join(
+      f'<body name="s{i}" pos="{0.6 + i * 0.2} 0 {0.045 if i == 0 else 0.4}">'
+      f'<freejoint/><geom size="0.05" mass="0.2" contype="{1 if i == 0 else 0}" '
+      f'conaffinity="{1 if i == 0 else 0}"/><site name="site{i}"/></body>'
+      for i in range(6)
+    )
+    passive_str = "true" if passive else "false"
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" jacobian="sparse" timestep="0.005"
+                iterations="20" tolerance="1e-10">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" solimp="0.9 0.95 0.001" solref="0.02 1"/>
+          <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 {0.015 if passive else 0.25}" dim="2" mass="0.5">
+            <contact selfcollide="none" passive="{passive_str}"/>
+            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="both"/>
+          </flexcomp>
+          {spheres}
+        </worldbody>
+        <equality>
+          <connect site1="site0" site2="site5"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qvel_noise=0.1,
+      nconmax=256,
+      njmax=512,
+    )
+    self.assertGreater(m.nv, types.CHOLESKY_LARGE_DIM)
+    self.assertEqual(m.M_tile_size, types.TILE_SIZE_CHOLESKY_LARGE)
+    self.assertTrue(m.M_tile_has_efmK)
+    # passive=False exercises the non-contact 2D flex branch of use_eff_solve_newton
+    self.assertTrue(solver.use_eff_solve_newton(m, d))
+    ctx = solver.create_solver_context(m, d)
+    self.assertIsNone(ctx.h_tile_nz)
+    self.assertIsNotNone(ctx.h_col_list)
+
+    qvel_np = d.qvel.numpy().copy()
+    if nworld == 2:
+      qvel_np[1] *= -1.3
+      d.qvel.assign(qvel_np)
+
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertGreater(d.nefc.numpy()[0], 0)
+
+    qpos_np = d.qpos.numpy()
+    qacc = d.qacc.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qfrc = d.qfrc_constraint.numpy()
+    for w in range(nworld):
+      mjd.qpos[:] = qpos_np[w]
+      mjd.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc_smooth[w], mjd.qacc_smooth, atol=1e-3, rtol=1e-3)
+      np.testing.assert_allclose(qacc[w], mjd.qacc, atol=1e-3, rtol=1e-3)
+      np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=1e-3, rtol=1e-3)
+
+    # Calling _update_gradient directly with ctx.efm_con=None hoists passive contact assembly
+    ctx.done.zero_()
+    ctx.efm_con = None
+    solver._update_gradient(m, d, ctx)
+    if passive:
+      self.assertIsNotNone(ctx.efm_con)
+    self.assertTrue(np.all(np.isfinite(ctx.search.numpy())))
+
+  def test_newton_sparse_tiles_multiblock_incremental_skip(self):
+    """Multi-block Cholesky handles separate hfactor with skip_unchanged and skip_noflip."""
+    bodies = "".join(
+      f'<body name="b{i}" pos="{(i % 9) * 0.25} {(i // 9) * 0.25} {0.045 if i in (0, 20) else 0.5}">'
+      f'<freejoint/><geom size="0.05" mass="1.0"/><site name="s{i}"/></body>'
+      for i in range(45)
+    )
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="pyramidal" jacobian="sparse" timestep="0.005">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          {bodies}
+        </worldbody>
+        <equality><connect site1="s0" site2="s44"/></equality>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.3,
+      nconmax=32,
+      njmax=128,
+    )
+    mjw.forward(m, d)
+    ctx = solver.create_solver_context(m, d, inplace_cholesky=False)
+    self.assertNotEqual(ctx.hfactor.ptr, ctx.h.ptr)
+    self.assertIsNotNone(ctx.h_col_list)
+
+    # Initial factorization populates h, hfactor, and symbolic masks
+    ctx.done.zero_()
+    solver._update_gradient(m, d, ctx)
+    h_ref = ctx.h.numpy().copy()
+    # Symmetrize upper triangle of h_ref for exact NumPy reference solves
+    h_sym = [np.triu(h_ref[w, : m.nv, : m.nv]) + np.triu(h_ref[w, : m.nv, : m.nv], 1).T for w in range(2)]
+
+    # Test skip_unchanged=True, skip_noflip=False: poison world 0's h so it must reuse hfactor
+    rng = np.random.default_rng(0)
+    new_grad_nv = rng.standard_normal((2, m.nv)).astype(np.float32)
+    new_grad = np.zeros(ctx.grad.shape, dtype=np.float32)
+    new_grad[:, : m.nv] = new_grad_nv
+    h_poison = h_ref.copy()
+    h_poison[0] = np.nan
+    ctx.h.assign(h_poison)
+    ctx.grad.assign(new_grad)
+    ctx.quad_changed_count.assign(np.array([0, 1], dtype=np.int32))
+    ctx.state_changed_count.assign(np.array([1, 1], dtype=np.int32))
+    ctx.search.fill_(wp.inf)
+    solver._cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=False)
+
+    search_np = ctx.search.numpy()
+    sdot_np = ctx.search_dot.numpy()
+    ndec_np = ctx.newton_decrement.numpy()
+    for w in range(2):
+      expected = np.linalg.solve(h_sym[w], -new_grad_nv[w])
+      np.testing.assert_allclose(search_np[w], expected, atol=1e-3, rtol=1e-3)
+      np.testing.assert_allclose(sdot_np[w], float(expected @ expected), atol=1e-3, rtol=1e-3)
+      np.testing.assert_allclose(ndec_np[w], -float(expected @ new_grad_nv[w]), atol=1e-3, rtol=1e-3)
+
+    # Test skip_unchanged=True, skip_noflip=True: world 0 has state_changed=0 and stays untouched
+    sentinel = 987.5
+    ctx.search.fill_(sentinel)
+    ctx.quad_changed_count.assign(np.array([0, 1], dtype=np.int32))
+    ctx.state_changed_count.assign(np.array([0, 1], dtype=np.int32))
+    solver._cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=True)
+    search_noflip = ctx.search.numpy()
+    np.testing.assert_array_equal(search_noflip[0], sentinel)
+    np.testing.assert_allclose(search_noflip[1], np.linalg.solve(h_sym[1], -new_grad_nv[1]), atol=1e-3, rtol=1e-3)
 
   def test_newton_full_tile_pattern_blocked_cholesky(self):
     """A single chain couples every tile through M, so no tile can be skipped."""

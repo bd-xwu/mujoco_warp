@@ -4868,7 +4868,7 @@ class FlexContactParityTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
 
   def test_runtime_geom_contype_flex_collision(self):
-    """Enabling geom contype/conaffinity after put_model activates flex-plane/geom contacts."""
+    """Enabling geom or flex contype/conaffinity after put_model activates flex contacts."""
     xml_template = """
     <mujoco>
       <worldbody>
@@ -4903,14 +4903,47 @@ class FlexContactParityTest(parameterized.TestCase):
       self.assertEqual(got_geoms, {0, 1})
       np.testing.assert_allclose(d.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
 
+    # Runtime flex_contype/conaffinity edit activates flex-flex collision via topology-only flag.
+    ff_xml = """
+    <mujoco>
+      <worldbody>
+        <flexcomp name="f0" type="grid" dim="2" count="2 2 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.0" radius="0.01" mass="0.3">
+          <contact condim="3" selfcollide="none" contype="{ct}" conaffinity="{ct}"/>
+          <elasticity young="1e3"/>
+        </flexcomp>
+        <flexcomp name="f1" type="grid" dim="2" count="2 2 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.012" radius="0.01" mass="0.3">
+          <contact condim="3" selfcollide="none" contype="{ct}" conaffinity="{ct}"/>
+          <elasticity young="1e3"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m_ff_ref, d_ff_ref = test_data.fixture(xml=ff_xml.format(ct=1), nworld=1, nconmax=64, njmax=256)
+    mjw.forward(m_ff_ref, d_ff_ref)
+    ref_ff_nacon = int(d_ff_ref.nacon.numpy()[0])
+    self.assertGreater(ref_ff_nacon, 0)
+
+    _, _, m_ff, d_ff = test_data.fixture(xml=ff_xml.format(ct=0), nworld=1, nconmax=64, njmax=256)
+    self.assertTrue(m_ff.has_flex_flex_collide)
+    mjw.forward(m_ff, d_ff)
+    self.assertEqual(int(d_ff.nacon.numpy()[0]), 0)
+    m_ff.flex_contype.assign(np.ones(m_ff.nflex, dtype=np.int32))
+    m_ff.flex_conaffinity.assign(np.ones(m_ff.nflex, dtype=np.int32))
+    d_ff.qacc.fill_(wp.inf)
+    mjw.forward(m_ff, d_ff)
+    self.assertEqual(int(d_ff.nacon.numpy()[0]), ref_ff_nacon)
+    np.testing.assert_allclose(d_ff.qacc.numpy(), d_ff_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
+
   def test_fps_group_capacity_and_determinism(self):
-    """Fused FPS handles >MJ_MAXCONPAIR candidates across groups deterministically."""
+    """Fused FPS caps >MJ_MAXCONPAIR candidates at the group-capacity bound deterministically."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
           <geom type="plane" size="2 2 0.1"/>
-          <flexcomp name="cube" type="grid" dim="3" count="5 5 2" spacing="0.04 0.04 0.04"
+          <flexcomp name="cube" type="grid" dim="3" count="8 8 2" spacing="0.04 0.04 0.04"
                     pos="0 0 0.004" radius="0.01" mass="1.0">
             <contact condim="3" selfcollide="none"/>
             <elasticity young="1e3"/>
@@ -4919,17 +4952,29 @@ class FlexContactParityTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=2,
-      nconmax=256,
+      nconmax=70,
       njmax=1024,
       overrides={"opt.deterministic": int(types.DeterminismType.CONTACTS)},
     )
+    # 8x8 bottom face produces 64 > MJ_MAXCONPAIR (50) candidates/world, hitting nmax_groups = 2.
+    ws = collision_flex._allocate_flex_workspace(m, d)
+    self.assertEqual(ws.flex_group_bounds.shape[0], 2)
+    qpos = d.qpos.numpy().copy()
+    qpos[1, 0::3] += 0.03
+    qpos[1, 2::3] -= 0.001
+    d.qpos.assign(qpos)
+
     mjw.forward(m, d)
     nacon1 = int(d.nacon.numpy()[0])
     pos1 = d.contact.pos.numpy()[:nacon1].copy()
     dist1 = d.contact.dist.numpy()[:nacon1].copy()
-    # Two worlds x one (flex, plane) group caps at 2 * MJ_MAXCONPAIR contacts.
-    self.assertGreater(nacon1, 0)
-    self.assertLessEqual(nacon1, 2 * types.MJ_MAXCONPAIR)
+    elem1 = d.contact.elem.numpy()[:nacon1].copy()
+    vert1 = d.contact.vert.numpy()[:nacon1].copy()
+    worldid1 = d.contact.worldid.numpy()[:nacon1].copy()
+    # Both worlds exceed MJ_MAXCONPAIR and must be capped to exactly MJ_MAXCONPAIR contacts each.
+    self.assertEqual(nacon1, 2 * types.MJ_MAXCONPAIR)
+    np.testing.assert_array_equal(np.bincount(worldid1, minlength=2), [types.MJ_MAXCONPAIR, types.MJ_MAXCONPAIR])
+    self.assertFalse(np.allclose(pos1[worldid1 == 0], pos1[worldid1 == 1]))
 
     # Repeat forward and assert bit-exact contacts under DeterminismType.CONTACTS.
     d.qacc.fill_(wp.inf)
@@ -4937,6 +4982,8 @@ class FlexContactParityTest(parameterized.TestCase):
     self.assertEqual(int(d.nacon.numpy()[0]), nacon1)
     np.testing.assert_array_equal(d.contact.pos.numpy()[:nacon1], pos1)
     np.testing.assert_array_equal(d.contact.dist.numpy()[:nacon1], dist1)
+    np.testing.assert_array_equal(d.contact.elem.numpy()[:nacon1], elem1)
+    np.testing.assert_array_equal(d.contact.vert.numpy()[:nacon1], vert1)
 
   def test_elliptic_condim6_interp_flex_sparse_vs_dense(self):
     """Elliptic condim=6 interpolated flex contacts match across sparse, dense, and MuJoCo C."""

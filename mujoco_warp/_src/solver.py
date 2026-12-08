@@ -150,6 +150,8 @@ def create_solver_context(
       hfactor = h
     else:
       hfactor = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
+    if alloc_sparse_tiles and nv_pad % m.M_tile_size != 0:
+      raise ValueError(f"nv_pad ({nv_pad}) must be a multiple of M_tile_size ({m.M_tile_size})")
     ntiles = nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
     # H tiles follow from M (plus static discrete metric terms) and sparse J/metric terms;
@@ -6616,6 +6618,8 @@ def eff_solve_newton(
     )
   else:
     tile_size = m.M_tile_size
+    if nv_pad % tile_size != 0:
+      raise ValueError(f"nv_pad ({nv_pad}) must be a multiple of M_tile_size ({tile_size})")
     sparse_block_dim = _sparse_cholesky_block_dim(m)
     ntiles = nv_pad // tile_size
     nwords = (ntiles + 63) // 64
@@ -9384,7 +9388,7 @@ def solve_compact(m: types.Model, d: types.Data):
   # instead of running all iterations); fall back to the plain loop on CPU.
   nvp = d.nvmax_pad
   dense_compact = d.cJ.size > 0
-  gc = m.opt.graph_conditional and wp.get_device().is_cuda
+  gc = m.opt.graph_conditional and d.qacc.device.is_cuda
   opt2 = dataclasses.replace(m.opt, graph_conditional=gc)
   # Rescale default solver block_dim from full m.nv to compacted nvmax_pad unless overridden
   nv_block_full = max(32, min(256, ((m.nv + 31) // 32) * 32))
@@ -9407,6 +9411,7 @@ def solve_compact(m: types.Model, d: types.Data):
     nv=nvp,
     nv_pad=nvp,
     is_sparse=False,
+    M_tile_size=types.TILE_SIZE_JTDAJ_DENSE,  # nvmax_pad is aligned to TILE_SIZE_JTDAJ_DENSE
     M_tile_full=False,  # describes the uncompacted M
   )
   efc2 = dataclasses.replace(d.efc, J=d.cJ, Ma=d.cMa)

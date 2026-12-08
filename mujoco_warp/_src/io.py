@@ -603,15 +603,18 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     ra0 = int(L_rowadr[3 * p_blk])
     nob = int(L_rownnz[3 * p_blk]) - 1
     p_cols = L_colind[ra0 : ra0 + nob]
-    assert np.all(p_cols[:-1] < p_cols[1:]), "efm_L row columns must be strictly increasing"
+    if not np.all(p_cols[:-1] < p_cols[1:]):
+      raise ValueError("efm_L row columns must be strictly increasing")
     p_blk_set = set(int(c) for c in p_cols[::3])
     for k in range(int(BT_adr[p_blk]), int(BT_adr[p_blk + 1])):
       off = int(BT_off[k])
       if off > 0:
         qa0 = int(L_rowadr[3 * int(BT_row[k])])
         q_cols = L_colind[qa0 : qa0 + off]
-        assert np.all(q_cols[:-1] < q_cols[1:]), "efm_L ancestor columns must be strictly increasing"
-        assert all(int(c) in p_blk_set for c in q_cols[::3]), "efm_L ancestor columns must be a subset of child columns"
+        if not np.all(q_cols[:-1] < q_cols[1:]):
+          raise ValueError("efm_L ancestor columns must be strictly increasing")
+        if not all(int(c) in p_blk_set for c in q_cols[::3]):
+          raise ValueError("efm_L ancestor columns must be a subset of child columns")
 
   # Partition lower-triangular 3x3 blocks into independent contiguous components.
   min_col = np.array([int(L_colind[L_rowadr[3 * r_blk]]) // 3 for r_blk in range(nb)], dtype=np.int32)

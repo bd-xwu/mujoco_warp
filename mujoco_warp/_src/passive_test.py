@@ -2515,13 +2515,13 @@ class PassiveTest(parameterized.TestCase):
     _run_and_assert("zero_timestep", expect_damper=case not in ("3d_default", "3d_snh", "2d_stretch"))
 
   def test_runtime_flex_edgestiffness_edit(self):
-    """Mutating flex_edgestiffness/edgedamping from 0 to >0 after put_model takes effect."""
+    """Mutating 1D rod flex_edgestiffness/edgedamping from 0 to >0 after put_model takes effect."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <option integrator="Euler" timestep="0.002"/>
         <worldbody>
-          <flexcomp name="cloth" type="grid" dim="2" count="2 2 1" spacing="0.1 0.1 0.1"
+          <flexcomp name="rod" type="grid" dim="1" count="4 1 1" spacing="0.1 0.1 0.1"
                     pos="0 0 0.2" radius="0.01" mass="0.4">
             <edge equality="true" stiffness="0" damping="0"/>
             <contact selfcollide="none"/>

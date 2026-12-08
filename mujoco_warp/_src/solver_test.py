@@ -4881,9 +4881,13 @@ class CompactSolverTest(parameterized.TestCase):
     )
     self.assertFalse(solver.use_eff_solve_newton(m_nopass, d_nopass))
 
-  def test_multi_cta_cholesky_couplings_and_eff_solve(self):
+  @parameterized.parameters(
+    (6, 6, types.TILE_SIZE_JTDAJ_DENSE),
+    (13, 10, types.TILE_SIZE_CHOLESKY_SPARSE_LARGE),
+  )
+  def test_multi_cta_cholesky_couplings_and_eff_solve(self, nx, ny, expected_tile_size):
     """Multi-CTA RL Cholesky handles tendon, actuator, efm_con couplings and eff_solve_newton."""
-    xml = """
+    xml = f"""
     <mujoco>
       <option integrator="discrete" solver="Newton" jacobian="sparse" timestep="0.005" tolerance="1e-10">
         <flag warmstart="disable"/>
@@ -4895,7 +4899,7 @@ class CompactSolverTest(parameterized.TestCase):
           <geom size="0.03" mass="0.5"/>
           <site name="s0" pos="0 0 0"/>
         </body>
-        <flexcomp name="cloth" type="grid" dim="2" count="6 6 1" spacing="0.05 0.05 0.05"
+        <flexcomp name="cloth" type="grid" dim="2" count="{nx} {ny} 1" spacing="0.05 0.05 0.05"
                   pos="0 0 0.008" radius="0.01" mass="1.0">
           <contact condim="3" selfcollide="none" passive="true"/>
           <elasticity young="1e3" damping="1e-2"/>
@@ -4918,8 +4922,8 @@ class CompactSolverTest(parameterized.TestCase):
       </actuator>
     </mujoco>
     """
-    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.05, nconmax=256, njmax=512)
-    self.assertGreater(m.nv, 96)
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.05, nconmax=512, njmax=1024)
+    self.assertEqual(m.M_tile_size, expected_tile_size)
     self.assertTrue(solver.use_eff_solve_newton(m, d))
     qpos_np = d.qpos.numpy().copy()
     qvel_np = d.qvel.numpy().copy()
@@ -4931,6 +4935,10 @@ class CompactSolverTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
     with mock.patch.object(solver, "_use_multi_cta_cholesky", return_value=True):
       mjw.forward(m, d)
+      # Confirm tendon, actuator, and passive contact couplings are all active.
+      self.assertGreater(int(d.nacon.numpy()[0]), 0)
+      self.assertTrue(np.any(d.efm_ts.numpy() != 0.0))
+      self.assertTrue(np.any(d.efm_as.numpy() != 0.0))
       # Verify eff_solve_newton builds efm_con only once when efm_con=None.
       qacc_eff = wp.full((2, m.nv), wp.inf, dtype=float)
       with mock.patch.object(derivative, "build_efm_contact", wraps=derivative.build_efm_contact) as build_spy:
@@ -4948,13 +4956,15 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(qacc_rl, d.qacc.numpy(), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(qacc_smooth_rl, d.qacc_smooth.numpy(), atol=1e-4, rtol=1e-4)
 
-    for w in range(2):
-      mjd_w = mujoco.MjData(mjm)
-      mjd_w.qpos[:] = qpos_np[w]
-      mjd_w.qvel[:] = qvel_np[w]
-      mujoco.mj_forward(mjm, mjd_w)
-      np.testing.assert_allclose(qacc_smooth_rl[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
-      np.testing.assert_allclose(qacc_rl[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2.dev0"):
+      for w in range(2):
+        mjd_w = mujoco.MjData(mjm)
+        mjd_w.qpos[:] = qpos_np[w]
+        mjd_w.qvel[:] = qvel_np[w]
+        mujoco.mj_forward(mjm, mjd_w)
+        np.testing.assert_allclose(qacc_smooth_rl[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+        np.testing.assert_allclose(qacc_rl[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
     self.assertFalse(np.allclose(qacc_rl[0], qacc_rl[1]))
 
   def test_sparse_tile_multiword_and_col_list(self):
@@ -5090,16 +5100,16 @@ class CompactSolverTest(parameterized.TestCase):
       np.testing.assert_array_equal(pair[1][0][..., 1], 0)
       np.testing.assert_array_equal(pair[0][1], pair[1][1])
 
-    # Cross-word (>64 tile) coupling sets bit in word 1 and word 0.
-    cols_hi = np.array([17, 65 * tile_size + 1, 67 * tile_size + 2], dtype=np.int32)
-    vals_hi = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    # Unsorted cross-word (>64 tile) coupling exercises tb < ta, tb > ta, and word-1 off-diag.
+    cols_hi = np.array([67 * tile_size + 2, 17, 65 * tile_size + 1, 65 * tile_size + 5], dtype=np.int32)
+    vals_hi = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
     cm = wp.zeros((1, ntiles, 2), dtype=wp.uint64)
     od = wp.zeros((1, ntiles), dtype=int)
     wp.launch(
       solver._mark_h_tile_pattern_tendon(2, False, False, tile_size),
       dim=(1, 1),
       inputs=[
-        wp.array([3], dtype=int),
+        wp.array([len(cols_hi)], dtype=int),
         wp.array([0], dtype=int),
         wp.array(cols_hi, dtype=int),
         wp.array([vals_hi], dtype=float),
@@ -5111,9 +5121,11 @@ class CompactSolverTest(parameterized.TestCase):
       outputs=[cm, od],
     )
     cm_hi = cm.numpy()[0]
+    od_hi = od.numpy()[0]
     self.assertEqual(int(cm_hi[65, 0]), 1 << 1)
     self.assertEqual(int(cm_hi[67, 0]), 1 << 1)
     self.assertEqual(int(cm_hi[67, 1]), 1 << (65 - 64))
+    self.assertEqual(int(od_hi[65]), 1)
 
   def test_flip_solver_cg_to_newton_tile_size(self):
     """Switching a CG-built large flex (nv_pad % 32 == 0) to Newton preserves 16-wide tile masks."""
@@ -5149,6 +5161,50 @@ class CompactSolverTest(parameterized.TestCase):
     mjd_nwt.qvel[:] = d.qvel.numpy()[0]
     mujoco.mj_forward(mjm_nwt, mjd_nwt)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd_nwt.qacc, atol=1e-3, rtol=1e-2)
+
+  def test_compact_solve_large_flex_tile_size(self):
+    """Compact solve on a large flex (M_tile_size=32, 16-aligned nvmax_pad) matches MuJoCo C."""
+    xml = """
+    <mujoco>
+      <option integrator="Euler" solver="Newton" jacobian="sparse" timestep="0.005" tolerance="1e-10">
+        <flag sleep="enable" warmstart="disable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="cloth" type="grid" dim="2" count="13 10 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.008" radius="0.01" mass="1.0">
+          <contact condim="3" selfcollide="none"/>
+          <elasticity young="1e3"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.05, nconmax=512, njmax=2048)
+    self.assertEqual(m.nv, 390)
+    self.assertEqual(m.M_tile_size, types.TILE_SIZE_CHOLESKY_SPARSE_LARGE)
+    self.assertEqual(d.nvmax_pad, 400)
+    self.assertNotEqual(d.nvmax_pad % types.TILE_SIZE_CHOLESKY_SPARSE_LARGE, 0)
+
+    # Misaligned nv_pad for sparse-tile Cholesky must raise ValueError instead of truncating.
+    m_bad = dataclasses.replace(m, nv=d.nvmax_pad, nv_pad=d.nvmax_pad, is_sparse=False, M_tile_full=False)
+    with self.assertRaisesRegex(ValueError, "must be a multiple of M_tile_size"):
+      solver.create_solver_context(m_bad, d, inplace_cholesky=True)
+
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.5
+    d.qvel.assign(qvel_np)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertGreater(int(d.nefc.numpy()[0]), 0)
+    qacc = d.qacc.numpy()
+
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = d.qpos.numpy()[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
 
 if __name__ == "__main__":
